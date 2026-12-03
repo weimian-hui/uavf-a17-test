@@ -79,27 +79,41 @@ jobs:
           java-version: "17"
           distribution: "temurin"
 
-      # windows-latest already has Android SDK at C:\Android\android-sdk
-      # (cmdline-tools 16.0). setup-android@v3 fails here: its sdkmanager
-      # update exits 1 ("Computing updates..."). Use the preinstalled SDK
-      # directly instead of that action.
+      # windows-latest already has Android SDK at C:\Android\android-sdk.
+      # setup-android@v3 fails here: its sdkmanager update exits 1.
+      # Use the preinstalled SDK directly. Do NOT hardcode the
+      # cmdline-tools version — auto-detect it, the runner may ship
+      # 16.0, 17.0 or "latest".
       - name: Use preinstalled Android SDK
         shell: powershell
         run: |
           $sdkRoot = "C:\Android\android-sdk"
-          if (-not (Test-Path "$sdkRoot\cmdline-tools\16.0\bin\sdkmanager.bat")) { throw "Preinstalled SDK not found at $sdkRoot" }
+          Write-Host "Listing $sdkRoot\cmdline-tools:"
+          Get-ChildItem "$sdkRoot\cmdline-tools" -ErrorAction Stop | Select-Object Name | Out-Host
+          $sdkmanager = Get-ChildItem "$sdkRoot\cmdline-tools\*\bin\sdkmanager.bat" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $sdkmanager) { throw "No sdkmanager.bat found under $sdkRoot\cmdline-tools" }
+          Write-Host "Found sdkmanager at $sdkmanager"
+          $toolsDir = Split-Path (Split-Path $sdkmanager -Parent) -Parent
           "ANDROID_HOME=$sdkRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "ANDROID_SDK_ROOT=$sdkRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "$sdkRoot\cmdline-tools\16.0\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "ANDROID_CMDLINE_TOOLS=$toolsDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$toolsDir\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           "$sdkRoot\platform-tools" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-          Write-Host "Using preinstalled SDK at $sdkRoot"
+          Write-Host "Using preinstalled SDK at $sdkRoot, tools at $toolsDir"
 
       - name: Install Android platform 36 + build-tools 36.0.0
         shell: powershell
         run: |
           $sdkRoot = $env:ANDROID_HOME
           if (-not $sdkRoot) { $sdkRoot = "C:\Android\android-sdk" }
-          $sdkmanager = "$sdkRoot\cmdline-tools\16.0\bin\sdkmanager.bat"
+          $toolsDir = $env:ANDROID_CMDLINE_TOOLS
+          if (-not $toolsDir) {
+            $found = Get-ChildItem "$sdkRoot\cmdline-tools\*\bin\sdkmanager.bat" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $found) { throw "No sdkmanager.bat found under $sdkRoot\cmdline-tools" }
+            $toolsDir = Split-Path (Split-Path $found -Parent) -Parent
+          }
+          $sdkmanager = "$toolsDir\bin\sdkmanager.bat"
+          Write-Host "Using sdkmanager at $sdkmanager"
           # Accept licenses non-interactively
           @("y","y","y","y","y") | & $sdkmanager --licenses | Out-Null
           & $sdkmanager "platforms;android-36" "build-tools;36.0.0"
