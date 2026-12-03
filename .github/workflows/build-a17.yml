@@ -142,8 +142,13 @@ jobs:
       # so the script auto-generates a fresh test key (DPAPI password) and
       # signs with it. The APK therefore has a DIFFERENT signature from
       # upstream 1.2 / test14 — uninstall the old app first on the phone.
+      # build-release.ps1 uses [RandomNumberGenerator]::GetBytes(36),
+      # a static method that only exists in PowerShell 7 / .NET Core.
+      # Windows PowerShell 5.1 (the default `powershell` shell) does not
+      # have it and fails with "does not contain a method named 'GetBytes'".
+      # Run this step with pwsh (PowerShell 7) instead.
       - name: Build release APK
-        shell: powershell
+        shell: pwsh
         run: |
           .\uavf\android-app\build-release.ps1 `
             -BaseApk "$PWD\BaseApk.apk" `
