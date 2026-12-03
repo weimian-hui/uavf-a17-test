@@ -1,9 +1,63 @@
+diff --git a/android-app/AndroidManifest.xml b/android-app/AndroidManifest.xml
+index 3d53b51..d71278e 100644
+--- a/android-app/AndroidManifest.xml
++++ b/android-app/AndroidManifest.xml
+@@ -19,7 +19,7 @@
+     <!-- Development build only: permits adb run-as to preload the one disposable
+          Linux image directly into app-private storage, avoiding a second 9 GiB
+          external staging copy.  Remove this before any production release. -->
+-    <application android:debuggable="true" android:icon="@drawable/ic_uavf_brand" android:label="U-AVF" android:theme="@android:style/Theme.Material.NoActionBar">
++    <application android:name=".UavfApplication" android:debuggable="true" android:icon="@drawable/ic_uavf_brand" android:label="U-AVF" android:theme="@android:style/Theme.Material.NoActionBar">
+         <service android:name=".MavkDisplayService" android:exported="false"
+             android:process=":mavk" android:stopWithTask="false" />
+         <service android:name=".VmRuntimeService" android:exported="false"
+diff --git a/android-app/compile-java.ps1 b/android-app/compile-java.ps1
+index db9db33..675bd32 100644
+--- a/android-app/compile-java.ps1
++++ b/android-app/compile-java.ps1
+@@ -36,6 +36,33 @@ try {
+     Remove-Item -LiteralPath $emptyClasspath.FullName
+ }
+ 
+-$classpath = $AndroidJar + [IO.Path]::PathSeparator + $ClassesDir
+-& $Javac '-encoding' 'UTF-8' '-source' '17' '-target' '17' '-classpath' $classpath '-d' $ClassesDir @app @GeneratedSources
+-if ($LASTEXITCODE -ne 0) { throw 'U-AVF Android compilation failed' }
++# v3: compile-only stubs for hidden platform classes (see stub-src/README.md).
++# The vendored HiddenApiBypass library references dalvik.system.VMRuntime,
++# which is not in android.jar. The stub is compiled into a throwaway directory
++# that is added to the app javac -classpath ONLY; it is never copied into
++# $ClassesDir and therefore never reaches classes.dex or the APK. At runtime
++# the real boot-classpath VMRuntime is used. sun.misc.Unsafe needs no stub:
++# the real JDK class is on javac's default classpath for -source 17.
++# If stub-src is absent (partial patch), the build proceeds exactly as before.
++$stubDir = $null
++$appClasspath = $AndroidJar + [IO.Path]::PathSeparator + $ClassesDir
++$stubRoot = Join-Path $PSScriptRoot 'stub-src'
++if (Test-Path -LiteralPath $stubRoot) {
++    $stubSources = @(Get-ChildItem -LiteralPath $stubRoot -Recurse -Filter '*.java' -File |
++        ForEach-Object { $_.FullName })
++    if ($stubSources.Count -gt 0) {
++        $stubDir = New-Item -ItemType Directory -Path "$ClassesDir.stub-classes"
++        & $Javac '-encoding' 'UTF-8' '-source' '17' '-target' '17' '-classpath' $AndroidJar `
++            '-d' $stubDir.FullName @stubSources
++        if ($LASTEXITCODE -ne 0) { throw 'U-AVF stub compilation failed' }
++        $appClasspath = $AndroidJar + [IO.Path]::PathSeparator + $stubDir.FullName `
++            + [IO.Path]::PathSeparator + $ClassesDir
++    }
++}
++
++try {
++    & $Javac '-encoding' 'UTF-8' '-source' '17' '-target' '17' '-classpath' $appClasspath '-d' $ClassesDir @app @GeneratedSources
++    if ($LASTEXITCODE -ne 0) { throw 'U-AVF Android compilation failed' }
++} finally {
++    if ($stubDir) { Remove-Item -LiteralPath $stubDir.FullName -Recurse -Force }
++}
 diff --git a/android-app/src/com/example/winavf/AvfBuilderCompat.java b/android-app/src/com/example/winavf/AvfBuilderCompat.java
 new file mode 100644
-index 0000000..bbcecfe
+index 0000000..9f094e1
 --- /dev/null
 +++ b/android-app/src/com/example/winavf/AvfBuilderCompat.java
-@@ -0,0 +1,237 @@
+@@ -0,0 +1,285 @@
 +// SPDX-License-Identifier: LicenseRef-UAVF-1.0
 +package com.example.winavf;
 +
@@ -54,6 +108,13 @@ index 0000000..bbcecfe
 + * constructors found on the device, so the next diagnostics export from the phone
 + * reveals the real Android 17 signature instead of just "no such method".
 + *
++ * <p>v3: before any lookup, {@link AvfHiddenApiExemption#ensureExempted()}
++ * tries to lift the filtering for the whole process (vendored LSPosed
++ * HiddenApiBypass v6.2), and a failed plain lookup falls back to that
++ * library's Unsafe-based constructor getter. See that class for the honest
++ * limits: on Android 17 the library is unconfirmed, and if vivo actually
++ * removed the members instead of filtering them, nothing here can help.
++ *
 + * <p>Callers must keep using this helper for every AVF builder: the no-arg builders
 + * ({@code VirtualMachineCustomImageConfig$Builder}, {@code DisplayConfig$Builder},
 + * {@code GpuConfig$Builder}, {@code AudioConfig$Builder}) and the
@@ -96,6 +157,10 @@ index 0000000..bbcecfe
 +     * any builder that gained a context parameter on Android 17.
 +     */
 +    static Object newBuilder(Class<?> builderClass, Context context) throws ReflectiveOperationException {
++        // v3: lift hidden-API filtering for this process before touching any
++        // AVF member. Best effort, never throws; if it failed, the attempts
++        // below still run and record the failure in their own messages.
++        AvfHiddenApiExemption.ensureExempted();
 +        List<String> attempts = new ArrayList<>();
 +        // 1. Android 16 path: public no-arg constructor.
 +        try {
@@ -128,6 +193,38 @@ index 0000000..bbcecfe
 +                attempts.add("getDeclaredConstructor(Context) -> " + e.getMessage());
 +            } catch (Exception e) {
 +                attempts.add("getDeclaredConstructor(Context).newInstance() -> " + describeError(e));
++            }
++        }
++        // 3.5 (v3): if plain reflection still sees nothing, ask the vendored
++        // HiddenApiBypass library for the constructor through its Unsafe-based
++        // method-table scan, which bypasses hidden-API filtering without
++        // depending on the exemption having worked. Only reached on builds
++        // where steps 1-3 all failed, so Android 16 behaviour is untouched.
++        // Catch Throwable, not just Exception: a failed HiddenApiBypass
++        // static initialisation surfaces as ExceptionInInitializerError /
++        // NoClassDefFoundError (both Errors), and must be recorded, not crash
++        // the probe.
++        try {
++            Constructor<?> bypassed =
++                    org.lsposed.hiddenapibypass.HiddenApiBypass.getDeclaredConstructor(builderClass);
++            bypassed.setAccessible(true);
++            return bypassed.newInstance();
++        } catch (NoSuchMethodException e) {
++            attempts.add("HiddenApiBypass.getDeclaredConstructor() -> " + e.getMessage());
++        } catch (Throwable e) {
++            attempts.add("HiddenApiBypass.getDeclaredConstructor().newInstance() -> " + describeError(e));
++        }
++        if (context != null) {
++            try {
++                Constructor<?> bypassed = org.lsposed.hiddenapibypass.HiddenApiBypass
++                        .getDeclaredConstructor(builderClass, Context.class);
++                bypassed.setAccessible(true);
++                return bypassed.newInstance(context);
++            } catch (NoSuchMethodException e) {
++                attempts.add("HiddenApiBypass.getDeclaredConstructor(Context) -> " + e.getMessage());
++            } catch (Throwable e) {
++                attempts.add("HiddenApiBypass.getDeclaredConstructor(Context).newInstance() -> "
++                        + describeError(e));
 +            }
 +        }
 +        // 4. Last resort: enumerate every declared constructor and try each one whose
@@ -206,8 +303,13 @@ index 0000000..bbcecfe
 +     * iteration must be written against. Never trust a guessed signature over this.
 +     */
 +    static String dumpAvfSurface() {
++        // v3: exemption first, so the dump below shows the members as the app
++        // sees them AFTER the exemption attempt -- if constructors appear here
++        // that were <none> in test2, the exemption worked.
++        String exemption = AvfHiddenApiExemption.ensureExempted();
 +        StringBuilder out = new StringBuilder();
 +        out.append("AvfBuilderCompat AVF surface dump\n");
++        out.append(exemption).append("\n");
 +        out.append("sdk=").append(android.os.Build.VERSION.SDK_INT);
 +        out.append(" fingerprint=").append(android.os.Build.FINGERPRINT).append("\n");
 +        for (String name : SURFACE_TYPES) {
@@ -242,7 +344,7 @@ index 0000000..bbcecfe
 +    }
 +}
 diff --git a/android-app/src/com/example/winavf/AvfCompatibilityProbe.java b/android-app/src/com/example/winavf/AvfCompatibilityProbe.java
-index edc7c83..1d21847 100644
+index edc7c83..477d75b 100644
 --- a/android-app/src/com/example/winavf/AvfCompatibilityProbe.java
 +++ b/android-app/src/com/example/winavf/AvfCompatibilityProbe.java
 @@ -65,6 +65,9 @@ final class AvfCompatibilityProbe {
@@ -267,18 +369,20 @@ index edc7c83..1d21847 100644
              directory = Files.createTempDirectory(context.getCacheDir().toPath(), "avf-compat-").toFile();
              File wrapper = new File(directory, "wrapper.Image");
              File boot = new File(directory, "boot.img");
-@@ -178,6 +186,10 @@ final class AvfCompatibilityProbe {
+@@ -178,6 +186,12 @@ final class AvfCompatibilityProbe {
                  }
              }
          }
 +        // v2: which route built the config (builder / direct / bundle) and
 +        // where the surface dump went, so the exported diagnostics file
 +        // answers both questions without a second run.
-+        details += " ROUTE=" + AvfDirectConfig.lastRoute() + " SURFACE_AUDIT=" + surfaceAudit;
++        // v3: plus whether the hidden-API exemption attempt succeeded.
++        details += " ROUTE=" + AvfDirectConfig.lastRoute() + " SURFACE_AUDIT=" + surfaceAudit
++                + " " + AvfHiddenApiExemption.status();
          return new Result(status, created, booted, memory, storage, vsock, bytes, details);
      }
  
-@@ -186,8 +198,47 @@ final class AvfCompatibilityProbe {
+@@ -186,8 +200,47 @@ final class AvfCompatibilityProbe {
      }
  
      private Object configuration(File wrapper, File boot) throws Exception {
@@ -327,7 +431,7 @@ index edc7c83..1d21847 100644
          invoke(custom, "setName", String.class, VM_NAME);
          invoke(custom, "setOsName", String.class, VM_NAME);
          invoke(custom, "setKernelPath", String.class, wrapper.getAbsolutePath());
-@@ -196,7 +247,8 @@ final class AvfCompatibilityProbe {
+@@ -196,7 +249,8 @@ final class AvfCompatibilityProbe {
          invoke(custom, "addDisk", disk, disk.getMethod("RWDisk", String.class).invoke(null, boot.getPath()));
  
          Class<?> config = Class.forName("android.system.virtualmachine.VirtualMachineConfig");
@@ -337,7 +441,7 @@ index edc7c83..1d21847 100644
          invoke(builder, "setProtectedVm", boolean.class, false);
          invoke(builder, "setMemoryBytes", long.class, REQUESTED_MEMORY);
          invoke(builder, "setCpuTopology", int.class, config.getField("CPU_TOPOLOGY_ONE_CPU").getInt(null));
-@@ -204,7 +256,9 @@ final class AvfCompatibilityProbe {
+@@ -204,7 +258,9 @@ final class AvfCompatibilityProbe {
          invoke(builder, "setVmOutputCaptured", boolean.class, true);
          invoke(builder, "setConsoleInputDevice", String.class, "ttyS0");
          invoke(builder, "setCustomImageConfig", image, invoke(custom, "build"));
@@ -440,10 +544,10 @@ index 4e9b023..5a0a90f 100644
      private static void set(Object object, String method, Class<?> type, Object value) throws Exception {
 diff --git a/android-app/src/com/example/winavf/AvfDirectConfig.java b/android-app/src/com/example/winavf/AvfDirectConfig.java
 new file mode 100644
-index 0000000..641e629
+index 0000000..df4f964
 --- /dev/null
 +++ b/android-app/src/com/example/winavf/AvfDirectConfig.java
-@@ -0,0 +1,688 @@
+@@ -0,0 +1,782 @@
 +// SPDX-License-Identifier: LicenseRef-UAVF-1.0
 +package com.example.winavf;
 +
@@ -529,6 +633,16 @@ index 0000000..641e629
 + * reports OK / BLOCKED per entry; {@link AvfBuilderCompat#dumpAvfSurface()}
 + * appends its output to the surface dump. Run it on the phone and send the
 + * file back — it is the ground truth for v3.
++ *
++ * <p>v3: before any lookup, {@link AvfHiddenApiExemption#ensureExempted()}
++ * tries to lift the filtering for the whole process (vendored LSPosed
++ * HiddenApiBypass v6.2), and the private-constructor helper below falls back
++ * to that library's Unsafe-based getter when plain reflection cannot see a
++ * constructor. {@link #probeEntryPoints()} gains a v3 section that re-scans
++ * the decisive members through the library after the exemption attempt --
++ * that section is what tells v4 whether the members exist at all. See
++ * AvfHiddenApiExemption for the honest limits (Android 17 support
++ * unconfirmed; if vivo removed the members, nothing can bring them back).
 + *
 + * <p>What v2 does NOT do: it does not guess signatures, it does not use
 + * {@code Unsafe} or native code, and it does not change the Builder path —
@@ -661,6 +775,8 @@ index 0000000..641e629
 +     * exception carrying both failure chains if neither route works.
 +     */
 +    static Object buildVmConfig(Context context, ImageSpec image, VmSpec vm) throws Exception {
++        // v3: exemption first (see AvfHiddenApiExemption); never throws.
++        AvfHiddenApiExemption.ensureExempted();
 +        Throwable directError = null;
 +        try {
 +            Object config = buildVmDirect(context, image, vm);
@@ -1011,12 +1127,37 @@ index 0000000..641e629
 +        }
 +    }
 +
-+    /** Declared constructor with accessibility forced. */
++    /** Declared constructor with accessibility forced. v3: if plain reflection
++     *  cannot see the constructor (hidden-API filtering), fall back to the
++     *  vendored HiddenApiBypass library's Unsafe-based getter. Catch
++     *  Throwable: a failed library initialisation is an Error, not an
++     *  Exception, and must be reported as a blocked entry, not crash the
++     *  caller. */
 +    private static Constructor<?> declared(Class<?> type, Class<?>[] params)
 +            throws ReflectiveOperationException {
-+        Constructor<?> ctor = type.getDeclaredConstructor(params);
-+        ctor.setAccessible(true);
-+        return ctor;
++        try {
++            Constructor<?> ctor = type.getDeclaredConstructor(params);
++            ctor.setAccessible(true);
++            return ctor;
++        } catch (NoSuchMethodException plainFailure) {
++            try {
++                Constructor<?> bypassed =
++                        org.lsposed.hiddenapibypass.HiddenApiBypass.getDeclaredConstructor(type, params);
++                bypassed.setAccessible(true);
++                return bypassed;
++            } catch (Throwable bypassFailure) {
++                // Prefer the plain failure (the informative one) if the
++                // bypass path also failed to even initialise.
++                if (bypassFailure instanceof NoSuchMethodException) {
++                    throw plainFailure;
++                }
++                throw new NoSuchMethodException(
++                        "AvfDirectConfig: " + type.getName() + " constructor not reachable; plain: "
++                                + AvfBuilderCompat.describeError(plainFailure)
++                                + "; HiddenApiBypass: "
++                                + AvfBuilderCompat.describeError(bypassFailure));
++            }
++        }
 +    }
 +
 +    // ------------------------------------------------------------------
@@ -1025,6 +1166,11 @@ index 0000000..641e629
 +    // ------------------------------------------------------------------
 +
 +    static String probeEntryPoints() {
++        // v3: exemption first, so the v2 lines below report what plain
++        // reflection sees AFTER the exemption attempt (directly comparable
++        // with the test2 surface file), and the v3 section after them reports
++        // what the library's Unsafe-based getters see.
++        AvfHiddenApiExemption.ensureExempted();
 +        StringBuilder out = new StringBuilder();
 +        out.append("ENTRY POINTS (v2 direct/bundle routes):\n");
 +        probeCtor(out, "CustomImageConfig 18-arg public ctor", IMAGE,
@@ -1065,6 +1211,26 @@ index 0000000..641e629
 +                new Class<?>[]{String.class, classOrNull(VM)});
 +        probeMethod(out, "VirtualMachineManager.getCapabilities()",
 +                AVF + "VirtualMachineManager", "getCapabilities", new Class<?>[0]);
++        // v3: re-scan the decisive members through the vendored HiddenApiBypass
++        // library's Unsafe-based getters, after the exemption attempt. If
++        // these are OK while the v2 lines above are BLOCKED, the members
++        // exist and only the exemption (or the Unsafe getter) can reach them.
++        // If these are BLOCKED too, the members are almost certainly gone
++        // from this build rather than merely filtered -- and no further
++        // reflection trick can help. Never throws.
++        out.append("ENTRY POINTS (v3 hidden-api exemption):\n");
++        out.append("  ").append(AvfHiddenApiExemption.ensureExempted()).append("\n");
++        probeBypassCtor(out, "Builder no-arg ctor via HiddenApiBypass",
++                IMAGE + "$Builder", new Class<?>[0]);
++        probeBypassCtor(out, "CustomImageConfig 18-arg ctor via HiddenApiBypass", IMAGE,
++                new Class<?>[]{String.class, String.class, String.class, String.class,
++                        String[].class, arrayClass(IMAGE + "$Disk"), arrayClass(IMAGE + "$SharedPath"),
++                        classOrNull(IMAGE + "$DisplayConfig"),
++                        boolean.class, boolean.class, boolean.class, boolean.class, boolean.class,
++                        classOrNull(IMAGE + "$GpuConfig"), classOrNull(IMAGE + "$AudioConfig"),
++                        boolean.class, boolean.class, classOrNull(IMAGE + "$UsbConfig")});
++        probeBypassMethod(out, "VirtualMachineConfig.fromPersistableBundle via HiddenApiBypass",
++                VM, "fromPersistableBundle", new Class<?>[]{PersistableBundle.class});
 +        return out.toString();
 +    }
 +
@@ -1130,6 +1296,157 @@ index 0000000..641e629
 +            out.append("  ").append(label).append(": BLOCKED ")
 +                    .append(AvfBuilderCompat.describeError(e)).append("\n");
 +        }
++    }
++
++    /** v3: same probe through the HiddenApiBypass Unsafe-based getters. */
++    private static void probeBypassCtor(StringBuilder out, String label, String className,
++                                        Class<?>[] params) {
++        try {
++            Class<?> type = Class.forName(className);
++            for (Class<?> p : params) {
++                if (p == null) {
++                    out.append("  ").append(label).append(": BLOCKED (parameter class missing)\n");
++                    return;
++                }
++            }
++            org.lsposed.hiddenapibypass.HiddenApiBypass.getDeclaredConstructor(type, params);
++            out.append("  ").append(label).append(": OK\n");
++        } catch (Throwable e) {
++            out.append("  ").append(label).append(": BLOCKED ")
++                    .append(AvfHiddenApiExemption.rootCause(e)).append("\n");
++        }
++    }
++
++    /** v3: same probe through the HiddenApiBypass Unsafe-based getters. */
++    private static void probeBypassMethod(StringBuilder out, String label, String className,
++                                          String method, Class<?>[] params) {
++        try {
++            Class<?> type = Class.forName(className);
++            org.lsposed.hiddenapibypass.HiddenApiBypass.getDeclaredMethod(type, method, params);
++            out.append("  ").append(label).append(": OK\n");
++        } catch (Throwable e) {
++            out.append("  ").append(label).append(": BLOCKED ")
++                    .append(AvfHiddenApiExemption.rootCause(e)).append("\n");
++        }
++    }
++}
+diff --git a/android-app/src/com/example/winavf/AvfHiddenApiExemption.java b/android-app/src/com/example/winavf/AvfHiddenApiExemption.java
+new file mode 100644
+index 0000000..1150a16
+--- /dev/null
++++ b/android-app/src/com/example/winavf/AvfHiddenApiExemption.java
+@@ -0,0 +1,113 @@
++// SPDX-License-Identifier: LicenseRef-UAVF-1.0
++package com.example.winavf;
++
++/**
++ * Android 17 (API 37) compatibility, v3: hidden-API exemption for the AVF
++ * reflection in {@link AvfBuilderCompat} and {@link AvfDirectConfig}.
++ *
++ * <p>Why v3 exists (evidence from the v2 test build 1.2-a17-test2/17 on a vivo
++ * X200s, Android 17 / API 37, diagnostics 2026-12-03):
++ *
++ * <pre>
++ * VM creation = Failed
++ * DETAILS=... | Direct/bundle: Exception: AvfDirectConfig: no usable route
++ *   on this Android build. Direct: NoSuchMethodException:
++ *   ...VirtualMachineCustomImageConfig$Disk.&lt;init&gt; [boolean, class
++ *   java.lang.String] | Bundle: NoSuchMethodException:
++ *   VirtualMachineConfig.fromPersistableBundle not found on this build ...
++ *   ROUTE=failed(direct+Bundle)
++ *   SURFACE_AUDIT=AVF builder surface saved to .../avf-builder-surface-api37.txt
++ * </pre>
++ *
++ * and the surface file showed the whole {@code CustomImageConfig} subtree
++ * with <b>zero</b> visible constructors and <b>zero</b> visible methods
++ * (Builder, Disk, DisplayConfig, GpuConfig, AudioConfig, UsbConfig and all
++ * their Builders), while {@code VirtualMachineManager.create()} and
++ * {@code VirtualMachineConfig$Builder(Context)} are fine. v2's direct and
++ * bundle routes both failed for the same reason as v1's Builder route: the
++ * members are not visible to this app at all.
++ *
++ * <p>v3's hypothesis: the members still exist in the runtime classes and are
++ * only hidden by ART's hidden-API filtering (the classes themselves load
++ * fine, and AOSP main still declares all of them). The vendored LSPosed
++ * AndroidHiddenApiBypass library (v6.2, see
++ * {@code org.lsposed.hiddenapibypass}) can lift that filtering for the whole
++ * process by calling {@code VMRuntime.setHiddenApiExemptions("L")} through
++ * its Unsafe-based ArtMethod patching -- no plain reflection on the hidden
++ * method itself, which is exactly why the library exists. If the exemption
++ * succeeds, the plain {@code getDeclaredConstructor} / {@code getDeclaredMethod}
++ * calls in v1/v2 start seeing the members again and the Builder route works
++ * as on Android 16.
++ *
++ * <p>Honest limits (read before betting on v3):
++ * <ul>
++ *   <li>The library's Android 17 support is <b>unconfirmed</b>: v6.2 fixes an
++ *       Android 16 crash and its code already guards field-handle support
++ *       with {@code SDK_INT < 37}, which shows the authors know API 37
++ *       changed something, but no release is tagged as Android 17 tested.
++ *       The library's static initializer reads ART internal layouts through
++ *       Unsafe; if those layouts moved again on API 37, the class fails to
++ *       initialise and the exemption call throws -- caught here, never fatal.
++ *   <li>If vivo actually <b>removed</b> the members from the framework
++ *       classes on this build (rather than merely filtering them), no
++ *       exemption can bring them back. The v3 probe section in
++ *       {@link AvfDirectConfig#probeEntryPoints()} distinguishes the two
++ *       cases: it re-scans the decisive members through the library's
++ *       Unsafe-based getters after the exemption attempt.
++ *   <li>Hidden-API access flags are cached per member at first access, so
++ *       the exemption must run <b>before</b> any AVF reflection in the
++ *       process. That is why {@link UavfApplication#onCreate()} calls this
++ *       first; the defensive calls in AvfBuilderCompat / AvfDirectConfig
++ *       are belt-and-braces for any other entry point.
++ * </ul>
++ *
++ * <p>This class never throws: every failure is captured as a one-line status
++ * string that the compatibility probe appends to its DETAILS line.
++ */
++final class AvfHiddenApiExemption {
++    private static volatile boolean sAttempted = false;
++    private static volatile String sStatus = "HIDDEN_API_EXEMPTION=not-attempted";
++
++    private AvfHiddenApiExemption() {}
++
++    /**
++     * Attempt the exemption once per process. Idempotent, thread-safe, never
++     * throws. Returns the one-line status, e.g.
++     * {@code HIDDEN_API_EXEMPTION=OK} or
++     * {@code HIDDEN_API_EXEMPTION=FAILED(<root cause>)}.
++     */
++    static synchronized String ensureExempted() {
++        if (sAttempted) {
++            return sStatus;
++        }
++        sAttempted = true;
++        try {
++            boolean ok = org.lsposed.hiddenapibypass.HiddenApiBypass
++                    .addHiddenApiExemptions("L");
++            sStatus = ok
++                    ? "HIDDEN_API_EXEMPTION=OK"
++                    : "HIDDEN_API_EXEMPTION=FAILED(setHiddenApiExemptions returned false)";
++        } catch (Throwable e) {
++            sStatus = "HIDDEN_API_EXEMPTION=FAILED(" + rootCause(e) + ")";
++        }
++        return sStatus;
++    }
++
++    /** Cached status line; "not-attempted" if {@link #ensureExempted()} never ran. */
++    static String status() {
++        return sStatus;
++    }
++
++    /** Deepest cause, one line, so ExceptionInInitializerError chains stay readable. */
++    static String rootCause(Throwable error) {
++        Throwable root = error;
++        int depth = 0;
++        while (root.getCause() != null && root.getCause() != root && depth < 8) {
++            root = root.getCause();
++            depth++;
++        }
++        String message = root.getMessage();
++        return root.getClass().getSimpleName()
++                + (message == null ? "" : ": " + message);
 +    }
 +}
 diff --git a/android-app/src/com/example/winavf/ConsoleLoopbackProbe.java b/android-app/src/com/example/winavf/ConsoleLoopbackProbe.java
@@ -1303,6 +1620,42 @@ index dcaaa62..8063bc2 100644
      }
  
      private static void set(Object builder, String property, Class<?> type, Object value) throws Exception {
+diff --git a/android-app/src/com/example/winavf/UavfApplication.java b/android-app/src/com/example/winavf/UavfApplication.java
+new file mode 100644
+index 0000000..ccc2c5e
+--- /dev/null
++++ b/android-app/src/com/example/winavf/UavfApplication.java
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: LicenseRef-UAVF-1.0
++package com.example.winavf;
++
++import android.app.Application;
++
++/**
++ * Android 17 (API 37) compatibility, v3: the earliest hook in the app.
++ *
++ * <p>The hidden-API exemption in {@link AvfHiddenApiExemption} must run
++ * before any AVF reflection happens in a process, because ART caches hidden
++ * API access decisions per member at first access. The Application's
++ * {@code onCreate()} runs before any activity or service in every process
++ * (main, {@code :mavk}, and the foreground VM service all instantiate this
++ * class), so it is the right place. The call is best-effort and never fatal:
++ * if the exemption library fails to initialise on this build, the app still
++ * starts and the AVF probes still run and report the failure in their
++ * diagnostics instead of crashing at launch.
++ *
++ * <p>Registered in AndroidManifest.xml as {@code android:name=".UavfApplication"}
++ * on the {@code <application>} element. There was no custom Application class
++ * before v3; on Android 16 and other builds where the Builders are reachable
++ * this changes nothing except one harmless no-op exemption call per process.
++ */
++public class UavfApplication extends Application {
++    @Override
++    public void onCreate() {
++        super.onCreate();
++        AvfHiddenApiExemption.ensureExempted();
++    }
++}
 diff --git a/android-app/src/com/example/winavf/UbuntuVmConfig.java b/android-app/src/com/example/winavf/UbuntuVmConfig.java
 index c899b7f..8bc877b 100644
 --- a/android-app/src/com/example/winavf/UbuntuVmConfig.java
@@ -1491,6 +1844,882 @@ index eafe77f..e303169 100644
      }
  
      WindowsAvfOwner(Object raw) throws ReflectiveOperationException {
+diff --git a/android-app/src/org/lsposed/hiddenapibypass/CoreOjClassLoader.java b/android-app/src/org/lsposed/hiddenapibypass/CoreOjClassLoader.java
+new file mode 100644
+index 0000000..1184d2a
+--- /dev/null
++++ b/android-app/src/org/lsposed/hiddenapibypass/CoreOjClassLoader.java
+@@ -0,0 +1,89 @@
++/*
++ * VENDORED for U-AVF Android 17 patch v3, from LSPosed/AndroidHiddenApiBypass
++ * tag v6.2 (commit 4efc64fcada7df15e7b5ba068e774343b760270d, 2026-10-09),
++ * Apache License 2.0 (see the original LICENSE in that repository).
++ *
++ * Mechanical adaptations for the U-AVF build (plain javac, no Gradle, no
++ * AndroidX on the classpath) -- behaviour unchanged:
++ *   1. import stub.dalvik.system.VMRuntime -> import dalvik.system.VMRuntime
++ *      import stub.sun.misc.Unsafe          -> import sun.misc.Unsafe
++ *      Upstream compiles against stub.* classes and rewrites the references
++ *      to the real platform classes with ASM bytecode remapping at packaging
++ *      time. This build has no such step, so the rewrite is done here at
++ *      source level; the real classes are supplied at compile time by the
++ *      JDK (sun.misc.Unsafe) and by android-app/stub-src (dalvik.system
++ *      .VMRuntime, compile-only, never packaged -- at runtime the real
++ *      boot-classpath class is used).
++ *   2. androidx.annotation imports and @NonNull/@Nullable/@RequiresApi
++ *      annotations removed (compile-time only, no AndroidX in this build).
++ *   3. BuildConfig.DEBUG is provided by the sibling stub class
++ *      org.lsposed.hiddenapibypass.library.BuildConfig (DEBUG = false).
++ * LSPass is NOT vendored: only HiddenApiBypass is used.
++ */
++
++package org.lsposed.hiddenapibypass;
++
++import android.os.Build;
++
++
++import java.lang.invoke.MethodHandle;
++import java.lang.reflect.Executable;
++import java.lang.reflect.Field;
++
++import dalvik.system.PathClassLoader;
++
++final class CoreOjClassLoader extends PathClassLoader {
++    private final boolean useHelperStubs;
++
++    static String getBootClassPath() {
++        String bootClassPath = System.getProperty("java.boot.class.path", "");
++        assert bootClassPath != null;
++        return bootClassPath;
++    }
++
++    private static String getCoreOjPath() {
++        return getBootClassPath().split(":", 2)[0];
++    }
++
++    CoreOjClassLoader() {
++        this(getCoreOjPath(), null, true);
++    }
++
++    CoreOjClassLoader(String path) {
++        this(path, null, true);
++    }
++
++    CoreOjClassLoader(String path, ClassLoader parent) {
++        this(path, parent, false);
++    }
++
++    private CoreOjClassLoader(String path, ClassLoader parent, boolean useHelperStubs) {
++        super(path, parent);
++        this.useHelperStubs = useHelperStubs;
++    }
++
++    @Override
++    public Class<?> loadClass(String name) throws ClassNotFoundException {
++        if (Object.class.getName().equals(name)) {
++            return Object.class;
++        }
++        try {
++            return findClass(name);
++        } catch (ClassNotFoundException ignored) {
++            // no class file in jar before art moved to apex.
++        }
++        if (!useHelperStubs) {
++            return super.loadClass(name);
++        }
++        if (Executable.class.getName().equals(name)) {
++            return Helper.Executable.class;
++        } else if (MethodHandle.class.getName().equals(name)) {
++            return Helper.MethodHandle.class;
++        } else if (Class.class.getName().equals(name)) {
++            return Helper.Class.class;
++        } else if (Field.class.getName().equals(name)) {
++            return Helper.Field.class;
++        }
++        return super.loadClass(name);
++    }
++}
+diff --git a/android-app/src/org/lsposed/hiddenapibypass/Helper.java b/android-app/src/org/lsposed/hiddenapibypass/Helper.java
+new file mode 100644
+index 0000000..5ccccba
+--- /dev/null
++++ b/android-app/src/org/lsposed/hiddenapibypass/Helper.java
+@@ -0,0 +1,162 @@
++/*
++ * Copyright (C) 2021-2025 LSPosed
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++/*
++ * VENDORED for U-AVF Android 17 patch v3, from LSPosed/AndroidHiddenApiBypass
++ * tag v6.2 (commit 4efc64fcada7df15e7b5ba068e774343b760270d, 2026-10-09),
++ * Apache License 2.0 (see the original LICENSE in that repository).
++ *
++ * Mechanical adaptations for the U-AVF build (plain javac, no Gradle, no
++ * AndroidX on the classpath) -- behaviour unchanged:
++ *   1. import stub.dalvik.system.VMRuntime -> import dalvik.system.VMRuntime
++ *      import stub.sun.misc.Unsafe          -> import sun.misc.Unsafe
++ *      Upstream compiles against stub.* classes and rewrites the references
++ *      to the real platform classes with ASM bytecode remapping at packaging
++ *      time. This build has no such step, so the rewrite is done here at
++ *      source level; the real classes are supplied at compile time by the
++ *      JDK (sun.misc.Unsafe) and by android-app/stub-src (dalvik.system
++ *      .VMRuntime, compile-only, never packaged -- at runtime the real
++ *      boot-classpath class is used).
++ *   2. androidx.annotation imports and @NonNull/@Nullable/@RequiresApi
++ *      annotations removed (compile-time only, no AndroidX in this build).
++ *   3. BuildConfig.DEBUG is provided by the sibling stub class
++ *      org.lsposed.hiddenapibypass.library.BuildConfig (DEBUG = false).
++ * LSPass is NOT vendored: only HiddenApiBypass is used.
++ */
++
++package org.lsposed.hiddenapibypass;
++
++import java.lang.invoke.MethodType;
++import java.util.HashSet;
++import java.util.Set;
++
++@SuppressWarnings("unused")
++public class Helper {
++    static final Set<String> signaturePrefixes = new HashSet<>();
++    private static long[] cachedOffsetData;
++
++    public static long[] getCachedOffsetData() {
++        return cachedOffsetData;
++    }
++
++    public static void setCachedOffsetData(long[] data) {
++        if (cachedOffsetData == null && data.length == 6) {
++            cachedOffsetData = data;
++        } else {
++            throw new IllegalArgumentException();
++        }
++    }
++
++    static boolean checkArgsForInvokeMethod(java.lang.Class<?>[] params, Object[] args) {
++        if (params.length != args.length) return false;
++        for (int i = 0; i < params.length; ++i) {
++            if (params[i].isPrimitive()) {
++                if (params[i] == int.class && !(args[i] instanceof Integer)) return false;
++                else if (params[i] == byte.class && !(args[i] instanceof Byte)) return false;
++                else if (params[i] == char.class && !(args[i] instanceof Character)) return false;
++                else if (params[i] == boolean.class && !(args[i] instanceof Boolean)) return false;
++                else if (params[i] == double.class && !(args[i] instanceof Double)) return false;
++                else if (params[i] == float.class && !(args[i] instanceof Float)) return false;
++                else if (params[i] == long.class && !(args[i] instanceof Long)) return false;
++                else if (params[i] == short.class && !(args[i] instanceof Short)) return false;
++            } else if (args[i] != null && !params[i].isInstance(args[i])) return false;
++        }
++        return true;
++    }
++
++    static public class MethodHandle {
++        private final MethodType type = null;
++        private MethodType nominalType;
++        private MethodHandle cachedSpreadInvoker;
++        protected final int handleKind = 0;
++
++        // The ArtMethod* or ArtField* associated with this method handle (used by the runtime).
++        protected final long artFieldOrMethod = 0;
++    }
++
++    static final public class Class {
++        private transient ClassLoader classLoader;
++        private transient java.lang.Class<?> componentType;
++        private transient Object dexCache;
++        private transient Object extData;
++        private transient Object[] ifTable;
++        private transient String name;
++        private transient java.lang.Class<?> superClass;
++        private transient Object vtable;
++        private transient long iFields;
++        private transient long methods;
++        private transient long sFields;
++        private transient int accessFlags;
++        private transient int classFlags;
++        private transient int classSize;
++        private transient int clinitThreadId;
++        private transient int dexClassDefIndex;
++        private transient volatile int dexTypeIndex;
++        private transient int numReferenceInstanceFields;
++        private transient int numReferenceStaticFields;
++        private transient int objectSize;
++        private transient int objectSizeAllocFastPath;
++        private transient int primitiveType;
++        private transient int referenceInstanceOffsets;
++        private transient int status;
++        private transient short copiedMethodsOffset;
++        private transient short virtualMethodsOffset;
++    }
++
++    static public class AccessibleObject {
++        private boolean override;
++    }
++
++    static final public class Executable extends AccessibleObject {
++        private Class declaringClass;
++        private Class declaringClassOfOverriddenMethod;
++        private Object[] parameters;
++        private long artMethod;
++        private int accessFlags;
++    }
++
++    static final public class Field extends AccessibleObject {
++        private int accessFlags;
++        private Class declaringClass;
++        private int artFieldIndex;
++        private int offset;
++        private Class type;
++    }
++
++    @SuppressWarnings("EmptyMethod")
++    public static class NeverCall {
++        private static void a() {
++        }
++
++        private static void b() {
++        }
++
++        private static int s;
++        private static int t;
++        private int i;
++        private int j;
++    }
++
++    public static class InvokeStub {
++        private static Object invoke(Object... args) {
++            throw new IllegalStateException("Failed to invoke the method");
++        }
++
++        private InvokeStub(Object... args) {
++            throw new IllegalStateException("Failed to new a instance");
++        }
++    }
++}
+diff --git a/android-app/src/org/lsposed/hiddenapibypass/HiddenApiBypass.java b/android-app/src/org/lsposed/hiddenapibypass/HiddenApiBypass.java
+new file mode 100644
+index 0000000..3557f92
+--- /dev/null
++++ b/android-app/src/org/lsposed/hiddenapibypass/HiddenApiBypass.java
+@@ -0,0 +1,538 @@
++/*
++ * Copyright (C) 2021-2025 LSPosed
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++/*
++ * VENDORED for U-AVF Android 17 patch v3, from LSPosed/AndroidHiddenApiBypass
++ * tag v6.2 (commit 4efc64fcada7df15e7b5ba068e774343b760270d, 2026-10-09),
++ * Apache License 2.0 (see the original LICENSE in that repository).
++ *
++ * Mechanical adaptations for the U-AVF build (plain javac, no Gradle, no
++ * AndroidX on the classpath) -- behaviour unchanged:
++ *   1. import stub.dalvik.system.VMRuntime -> import dalvik.system.VMRuntime
++ *      import stub.sun.misc.Unsafe          -> import sun.misc.Unsafe
++ *      Upstream compiles against stub.* classes and rewrites the references
++ *      to the real platform classes with ASM bytecode remapping at packaging
++ *      time. This build has no such step, so the rewrite is done here at
++ *      source level; the real classes are supplied at compile time by the
++ *      JDK (sun.misc.Unsafe) and by android-app/stub-src (dalvik.system
++ *      .VMRuntime, compile-only, never packaged -- at runtime the real
++ *      boot-classpath class is used).
++ *   2. androidx.annotation imports and @NonNull/@Nullable/@RequiresApi
++ *      annotations removed (compile-time only, no AndroidX in this build).
++ *   3. BuildConfig.DEBUG is provided by the sibling stub class
++ *      org.lsposed.hiddenapibypass.library.BuildConfig (DEBUG = false).
++ * LSPass is NOT vendored: only HiddenApiBypass is used.
++ */
++
++package org.lsposed.hiddenapibypass;
++
++import android.os.Build;
++import android.util.Log;
++
++
++import org.lsposed.hiddenapibypass.library.BuildConfig;
++
++import java.lang.invoke.MethodHandle;
++import java.lang.invoke.MethodHandles;
++import java.lang.reflect.Constructor;
++import java.lang.reflect.Executable;
++import java.lang.reflect.Field;
++import java.lang.reflect.InvocationTargetException;
++import java.lang.reflect.Method;
++import java.lang.reflect.Modifier;
++import java.lang.reflect.Type;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.stream.Collectors;
++
++import dalvik.system.VMRuntime;
++import sun.misc.Unsafe;
++
++public final class HiddenApiBypass {
++    private static final String TAG = "HiddenApiBypass";
++    private static final Unsafe unsafe;
++    private static final long methodOffset;
++    private static final long classOffset;
++    private static final long artOffset;
++    private static final long methodsOffset;
++    private static final long iFieldOffset;
++    private static final long sFieldOffset;
++    private static final long artMethodSize;
++    private static final long artMethodBias;
++    private static final long artFieldSize;
++    private static final long artFieldBias;
++    private static final boolean instanceFieldHandleSupported;
++    private static final boolean staticFieldHandleSupported;
++    private static final Map<String, ClassLoader> fieldClassLoaders = new HashMap<>();
++    private static volatile long fieldDeclaringClassOffset = -1;
++    private static volatile long fieldTypeOffset = -1;
++
++    static {
++        try {
++            //noinspection JavaReflectionMemberAccess DiscouragedPrivateApi
++            unsafe = (Unsafe) Unsafe.class.getDeclaredMethod("getUnsafe").invoke(null);
++            assert unsafe != null;
++            long[] data = Helper.getCachedOffsetData();
++            if (data == null) {
++                data = readOffsetData(Helper.Executable.class, Helper.MethodHandle.class, Helper.Class.class);
++                Helper.setCachedOffsetData(data);
++            } else if (BuildConfig.DEBUG) {
++                Log.d(TAG, "Using cached offset data");
++            }
++            methodOffset = data[0];
++            classOffset = data[1];
++            artOffset = data[2];
++            methodsOffset = data[3];
++            iFieldOffset = data[4];
++            sFieldOffset = data[5];
++            long[] rtData = readOffsetDataRT(artOffset, methodsOffset, iFieldOffset);
++            artMethodSize = rtData[0];
++            artMethodBias = rtData[1];
++            artFieldSize = rtData[2];
++            artFieldBias = rtData[3];
++            instanceFieldHandleSupported = Build.VERSION.SDK_INT < 37 && isFieldHandleSupported("i", "j");
++            staticFieldHandleSupported = Build.VERSION.SDK_INT < 37 && isFieldHandleSupported("s", "t");
++        } catch (ReflectiveOperationException e) {
++            Log.e(TAG, "Initialize error", e);
++            throw new ExceptionInInitializerError(e);
++        }
++    }
++
++    private static long[] readOffsetData(Class<?> executableClass, Class<?> methodHandleClass, Class<?> classClass) throws ReflectiveOperationException {
++        long methodOffset = unsafe.objectFieldOffset(executableClass.getDeclaredField("artMethod"));
++        long classOffset = unsafe.objectFieldOffset(executableClass.getDeclaredField("declaringClass"));
++        long artOffset = unsafe.objectFieldOffset(methodHandleClass.getDeclaredField("artFieldOrMethod"));
++        long methodsOffset = unsafe.objectFieldOffset(classClass.getDeclaredField("methods"));
++        long iFieldOffset;
++        long sFieldOffset;
++        try {
++            iFieldOffset = unsafe.objectFieldOffset(classClass.getDeclaredField("fields"));
++            sFieldOffset = iFieldOffset;
++        } catch (NoSuchFieldException e) {
++            iFieldOffset = unsafe.objectFieldOffset(classClass.getDeclaredField("iFields"));
++            sFieldOffset = unsafe.objectFieldOffset(classClass.getDeclaredField("sFields"));
++            if (isMergedFields(iFieldOffset)) {
++                sFieldOffset = iFieldOffset;
++            }
++        }
++
++        return new long[]{
++                methodOffset,
++                classOffset,
++                artOffset,
++                methodsOffset,
++                iFieldOffset,
++                sFieldOffset,
++        };
++    }
++
++    private static long[] readOffsetDataRT(long artOffset, long methodsOffset, long iFieldOffset) throws ReflectiveOperationException {
++        Method mA = Helper.NeverCall.class.getDeclaredMethod("a");
++        Method mB = Helper.NeverCall.class.getDeclaredMethod("b");
++        mA.setAccessible(true);
++        mB.setAccessible(true);
++        MethodHandle mhA = MethodHandles.lookup().unreflect(mA);
++        MethodHandle mhB = MethodHandles.lookup().unreflect(mB);
++        long aAddr = unsafe.getLong(mhA, artOffset);
++        long bAddr = unsafe.getLong(mhB, artOffset);
++        long aMethods = unsafe.getLong(Helper.NeverCall.class, methodsOffset);
++        long artMethodSize = bAddr - aAddr;
++        if (BuildConfig.DEBUG) Log.v(TAG, artMethodSize + " " +
++                Long.toString(aAddr, 16) + ", " +
++                Long.toString(bAddr, 16) + ", " +
++                Long.toString(aMethods, 16));
++        long artMethodBias = aAddr - aMethods - artMethodSize;
++
++        Field fI = Helper.NeverCall.class.getDeclaredField("i");
++        Field fJ = Helper.NeverCall.class.getDeclaredField("j");
++        fI.setAccessible(true);
++        fJ.setAccessible(true);
++        MethodHandle mhI = MethodHandles.lookup().unreflectGetter(fI);
++        MethodHandle mhJ = MethodHandles.lookup().unreflectGetter(fJ);
++        long iAddr = unsafe.getLong(mhI, artOffset);
++        long jAddr = unsafe.getLong(mhJ, artOffset);
++        long iFields = unsafe.getLong(Helper.NeverCall.class, iFieldOffset);
++        long artFieldSize = jAddr - iAddr;
++        if (BuildConfig.DEBUG) Log.v(TAG, artFieldSize + " " +
++                Long.toString(iAddr, 16) + ", " +
++                Long.toString(jAddr, 16) + ", " +
++                Long.toString(iFields, 16));
++        long artFieldBias = iAddr - iFields;
++
++        return new long[]{
++                artMethodSize,
++                artMethodBias,
++                artFieldSize,
++                artFieldBias,
++        };
++    }
++
++    private static boolean isMergedFields(long fieldOffset) {
++        long fields = unsafe.getLong(Helper.NeverCall.class, fieldOffset);
++        return fields != 0 && unsafe.getInt(fields) == 4;
++    }
++
++    private static ClassLoader getFieldClassLoader(String path) {
++        synchronized (fieldClassLoaders) {
++            ClassLoader classLoader = fieldClassLoaders.get(path);
++            if (classLoader == null) {
++                classLoader = new CoreOjClassLoader(path, HiddenApiBypass.class.getClassLoader());
++                fieldClassLoaders.put(path, classLoader);
++            }
++            return classLoader;
++        }
++    }
++
++    private static void ensureFieldOffsets() throws ReflectiveOperationException {
++        if (fieldDeclaringClassOffset >= 0) return;
++        synchronized (HiddenApiBypass.class) {
++            if (fieldDeclaringClassOffset >= 0) return;
++            ClassLoader bootClassloader = new CoreOjClassLoader();
++            Class<?> fieldClass = bootClassloader.loadClass(Field.class.getName());
++            long declaringClassOffset = unsafe.objectFieldOffset(fieldClass.getDeclaredField("declaringClass"));
++            long typeOffset = unsafe.objectFieldOffset(fieldClass.getDeclaredField("type"));
++            fieldTypeOffset = typeOffset;
++            fieldDeclaringClassOffset = declaringClassOffset;
++        }
++    }
++
++    private static boolean isFieldHandleSupported(String sourceName, String targetName) {
++        try {
++            Field source = Helper.NeverCall.class.getDeclaredField(sourceName);
++            Field target = Helper.NeverCall.class.getDeclaredField(targetName);
++            source.setAccessible(true);
++            target.setAccessible(true);
++            MethodHandle handle = MethodHandles.lookup().unreflectGetter(source);
++            MethodHandle targetHandle = MethodHandles.lookup().unreflectGetter(target);
++            long sourceArtField = unsafe.getLong(handle, artOffset);
++            long targetArtField = unsafe.getLong(targetHandle, artOffset);
++            try {
++                unsafe.putLong(handle, artOffset, targetArtField);
++                Field reflected = MethodHandles.reflectAs(Field.class, handle);
++                return reflected.getDeclaringClass() == Helper.NeverCall.class
++                        && targetName.equals(reflected.getName());
++            } finally {
++                unsafe.putLong(handle, artOffset, sourceArtField);
++            }
++        } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
++            if (BuildConfig.DEBUG) Log.w(TAG, "MethodHandle field check failed", e);
++            return false;
++        }
++    }
++
++    /**
++     * create an instance of the given class {@code clazz} calling the restricted constructor with arguments {@code args}
++     *
++     * @param clazz    the class of the instance to new
++     * @param initargs arguments to call constructor
++     * @return the new instance
++     * @see Constructor#newInstance(Object...)
++     */
++    public static Object newInstance(Class<?> clazz, Object... initargs) throws NoSuchMethodException, IllegalAccessException, InvocationTargetException, InstantiationException {
++        Method stub = Helper.InvokeStub.class.getDeclaredMethod("invoke", Object[].class);
++        Constructor<?> ctor = Helper.InvokeStub.class.getDeclaredConstructor(Object[].class);
++        ctor.setAccessible(true);
++        long methods = unsafe.getLong(clazz, methodsOffset);
++        if (methods == 0) throw new NoSuchMethodException("Cannot find matching constructor");
++        int numMethods = unsafe.getInt(methods);
++        if (BuildConfig.DEBUG) Log.d(TAG, clazz + " has " + numMethods + " methods");
++        for (int i = 0; i < numMethods; i++) {
++            long method = methods + i * artMethodSize + artMethodBias;
++            unsafe.putLong(stub, methodOffset, method);
++            if (BuildConfig.DEBUG) Log.v(TAG, "got " + clazz.getTypeName() + "." + stub.getName() +
++                    "(" + Arrays.stream(stub.getParameterTypes()).map(Type::getTypeName).collect(Collectors.joining()) + ")");
++            if ("<init>".equals(stub.getName())) {
++                unsafe.putLong(ctor, methodOffset, method);
++                unsafe.putObject(ctor, classOffset, clazz);
++                Class<?>[] params = ctor.getParameterTypes();
++                if (Helper.checkArgsForInvokeMethod(params, initargs))
++                    return ctor.newInstance(initargs);
++            }
++        }
++        throw new NoSuchMethodException("Cannot find matching constructor");
++    }
++
++    /**
++     * invoke a restrict method named {@code methodName} of the given class {@code clazz} with this object {@code thiz} and arguments {@code args}
++     *
++     * @param clazz      the class call the method on (this parameter is required because this method cannot call inherit method)
++     * @param thiz       this object, which can be {@code null} if the target method is static
++     * @param methodName the method name
++     * @param args       arguments to call the method with name {@code methodName}
++     * @return the return value of the method
++     * @see Method#invoke(Object, Object...)
++     */
++    public static Object invoke(Class<?> clazz, Object thiz, String methodName, Object... args) throws NoSuchMethodException, InvocationTargetException, IllegalAccessException {
++        if (thiz != null && !clazz.isInstance(thiz)) {
++            throw new IllegalArgumentException("this object is not an instance of the given class");
++        }
++        Method stub = Helper.InvokeStub.class.getDeclaredMethod("invoke", Object[].class);
++        stub.setAccessible(true);
++        long methods = unsafe.getLong(clazz, methodsOffset);
++        if (methods == 0) throw new NoSuchMethodException("Cannot find matching method");
++        int numMethods = unsafe.getInt(methods);
++        if (BuildConfig.DEBUG) Log.d(TAG, clazz + " has " + numMethods + " methods");
++        for (int i = 0; i < numMethods; i++) {
++            long method = methods + i * artMethodSize + artMethodBias;
++            unsafe.putLong(stub, methodOffset, method);
++            if (BuildConfig.DEBUG) Log.v(TAG, "got " + clazz.getTypeName() + "." + stub.getName() +
++                    "(" + Arrays.stream(stub.getParameterTypes()).map(Type::getTypeName).collect(Collectors.joining()) + ")");
++            if (methodName.equals(stub.getName())) {
++                Class<?>[] params = stub.getParameterTypes();
++                if (Helper.checkArgsForInvokeMethod(params, args))
++                    return stub.invoke(thiz, args);
++            }
++        }
++        throw new NoSuchMethodException("Cannot find matching method");
++    }
++
++    /**
++     * get declared methods of given class without hidden api restriction
++     *
++     * @param clazz the class to fetch declared methods (including constructors with name `&lt;init&gt;`)
++     * @return list of declared methods of {@code clazz}
++     */
++    public static List<Executable> getDeclaredMethods(Class<?> clazz) {
++        if (clazz.isPrimitive() || clazz.isArray()) return List.of();
++        MethodHandle mh;
++        try {
++            Method mA = Helper.NeverCall.class.getDeclaredMethod("a");
++            mA.setAccessible(true);
++            mh = MethodHandles.lookup().unreflect(mA);
++        } catch (NoSuchMethodException | IllegalAccessException e) {
++            return List.of();
++        }
++        long methods = unsafe.getLong(clazz, methodsOffset);
++        if (methods == 0) return List.of();
++        int numMethods = unsafe.getInt(methods);
++        if (BuildConfig.DEBUG) Log.d(TAG, clazz + " has " + numMethods + " methods");
++        List<Executable> list = new ArrayList<>(numMethods);
++        for (int i = 0; i < numMethods; i++) {
++            long method = methods + i * artMethodSize + artMethodBias;
++            unsafe.putLong(mh, artOffset, method);
++            Executable member = MethodHandles.reflectAs(Executable.class, mh);
++            if (BuildConfig.DEBUG)
++                Log.v(TAG, "got " + clazz.getTypeName() + "." + member.getName() +
++                        "(" + Arrays.stream(member.getParameterTypes()).map(Type::getTypeName).collect(Collectors.joining()) + ")");
++            list.add(member);
++        }
++        return list;
++    }
++
++    /**
++     * get a restrict method named {@code methodName} of the given class {@code clazz} with argument types {@code parameterTypes}
++     *
++     * @param clazz          the class where the expected method declares
++     * @param methodName     the expected method's name
++     * @param parameterTypes argument types of the expected method with name {@code methodName}
++     * @return the found method
++     * @throws NoSuchMethodException when no method matches the given parameters
++     * @see Class#getDeclaredMethod(String, Class[])
++     */
++    public static Method getDeclaredMethod(Class<?> clazz, String methodName, Class<?>... parameterTypes) throws NoSuchMethodException {
++        List<Executable> methods = getDeclaredMethods(clazz);
++        allMethods:
++        for (Executable method : methods) {
++            if (!method.getName().equals(methodName)) continue;
++            if (!(method instanceof Method)) continue;
++            Class<?>[] expectedTypes = method.getParameterTypes();
++            if (expectedTypes.length != parameterTypes.length) continue;
++            for (int i = 0; i < parameterTypes.length; ++i) {
++                if (parameterTypes[i] != expectedTypes[i]) continue allMethods;
++            }
++            return (Method) method;
++        }
++        throw new NoSuchMethodException("Cannot find matching method");
++    }
++
++    /**
++     * get a restrict constructor of the given class {@code clazz} with argument types {@code parameterTypes}
++     *
++     * @param clazz          the class where the expected constructor declares
++     * @param parameterTypes argument types of the expected constructor
++     * @return the found constructor
++     * @throws NoSuchMethodException when no constructor matches the given parameters
++     * @see Class#getDeclaredConstructor(Class[])
++     */
++    public static Constructor<?> getDeclaredConstructor(Class<?> clazz, Class<?>... parameterTypes) throws NoSuchMethodException {
++        List<Executable> methods = getDeclaredMethods(clazz);
++        allMethods:
++        for (Executable method : methods) {
++            if (!(method instanceof Constructor)) continue;
++            Class<?>[] expectedTypes = method.getParameterTypes();
++            if (expectedTypes.length != parameterTypes.length) continue;
++            for (int i = 0; i < parameterTypes.length; ++i) {
++                if (parameterTypes[i] != expectedTypes[i]) continue allMethods;
++            }
++            return (Constructor<?>) method;
++        }
++        throw new NoSuchMethodException("Cannot find matching constructor");
++    }
++
++
++    /**
++     * get declared non-static fields of given class without hidden api restriction
++     *
++     * @param clazz the class to fetch declared methods
++     * @return list of declared non-static fields of {@code clazz}
++     */
++    public static List<Field> getInstanceFields(Class<?> clazz) {
++        if (clazz.isPrimitive() || clazz.isArray()) return List.of();
++        if (!instanceFieldHandleSupported) return getFieldsFromClassLoader(clazz, false);
++        return getFieldsFromMethodHandle(clazz, false);
++    }
++
++    private static List<Field> getFieldsFromMethodHandle(Class<?> clazz, boolean wantStatic) {
++        MethodHandle mh;
++        try {
++            Field stub = Helper.NeverCall.class.getDeclaredField(wantStatic ? "s" : "i");
++            stub.setAccessible(true);
++            mh = MethodHandles.lookup().unreflectGetter(stub);
++        } catch (IllegalAccessException | NoSuchFieldException e) {
++            return List.of();
++        }
++        long fields = unsafe.getLong(clazz, wantStatic ? sFieldOffset : iFieldOffset);
++        if (fields == 0) return List.of();
++        int numFields = unsafe.getInt(fields);
++        if (BuildConfig.DEBUG) Log.d(TAG, clazz + " has " + numFields + " fields");
++        List<Field> list = new ArrayList<>(numFields);
++        for (int i = 0; i < numFields; i++) {
++            long field = fields + i * artFieldSize + artFieldBias;
++            unsafe.putLong(mh, artOffset, field);
++            Field member = MethodHandles.reflectAs(Field.class, mh);
++            if (BuildConfig.DEBUG)
++                Log.v(TAG, "got " + member.getType() + " " + clazz.getTypeName() + "." + member.getName());
++            if (Modifier.isStatic(member.getModifiers()) == wantStatic)
++                list.add(member);
++        }
++        return list;
++    }
++
++    private static List<Field> getFieldsFromClassLoader(Class<?> clazz, boolean wantStatic) {
++        try {
++            ensureFieldOffsets();
++            Class<?> clonedClass = loadCloneClass(clazz);
++            Field[] fields = clonedClass.getDeclaredFields();
++            List<Field> list = new ArrayList<>(fields.length);
++            for (Field field : fields) {
++                unsafe.putObject(field, fieldDeclaringClassOffset, clazz);
++                if (unsafe.getObject(field, fieldTypeOffset) == clonedClass) {
++                    unsafe.putObject(field, fieldTypeOffset, clazz);
++                }
++                if (Modifier.isStatic(field.getModifiers()) == wantStatic) {
++                    list.add(field);
++                }
++            }
++            return list;
++        } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
++            if (BuildConfig.DEBUG) Log.w(TAG, "Failed to materialize fields with classloader", e);
++            return List.of();
++        }
++    }
++
++    private static Class<?> loadCloneClass(Class<?> clazz) throws ClassNotFoundException {
++        String className = clazz.getName();
++        for (String path : getFieldClassLoaderPaths()) {
++            try {
++                Class<?> clonedClass = getFieldClassLoader(path).loadClass(className);
++                if (clonedClass != clazz) return clonedClass;
++            } catch (ClassNotFoundException ignored) {
++            }
++        }
++        throw new ClassNotFoundException(className);
++    }
++
++    private static List<String> getFieldClassLoaderPaths() {
++        String bootClassPath = CoreOjClassLoader.getBootClassPath();
++        ArrayList<String> paths = new ArrayList<>();
++        addFieldClassLoaderPath(paths, bootClassPath, "/system/framework/framework.jar");
++        for (String path : bootClassPath.split(":")) {
++            addFieldClassLoaderPath(paths, bootClassPath, path);
++        }
++        return paths;
++    }
++
++    private static void addFieldClassLoaderPath(ArrayList<String> paths, String bootClassPath, String path) {
++        if (path.isEmpty() || paths.contains(path)) return;
++        if (bootClassPath.equals(path)
++                || bootClassPath.startsWith(path + ":")
++                || bootClassPath.endsWith(":" + path)
++                || bootClassPath.contains(":" + path + ":")) {
++            paths.add(path);
++        }
++    }
++
++    /**
++     * get declared static fields of given class without hidden api restriction
++     *
++     * @param clazz the class to fetch declared methods
++     * @return list of declared static fields of {@code clazz}
++     */
++    public static List<Field> getStaticFields(Class<?> clazz) {
++        if (clazz.isPrimitive() || clazz.isArray()) return List.of();
++        if (!staticFieldHandleSupported) return getFieldsFromClassLoader(clazz, true);
++        return getFieldsFromMethodHandle(clazz, true);
++    }
++
++    /**
++     * Sets the list of exemptions from hidden API access enforcement.
++     *
++     * @param signaturePrefixes A list of class signature prefixes. Each item in the list is a prefix match on the type
++     *                          signature of a blacklisted API. All matching APIs are treated as if they were on
++     *                          the whitelist: access permitted, and no logging..
++     * @return whether the operation is successful
++     */
++    public static boolean setHiddenApiExemptions(String... signaturePrefixes) {
++        try {
++            Object runtime = invoke(VMRuntime.class, null, "getRuntime");
++            invoke(VMRuntime.class, runtime, "setHiddenApiExemptions", (Object) signaturePrefixes);
++            return true;
++        } catch (ReflectiveOperationException e) {
++            Log.w(TAG, "setHiddenApiExemptions", e);
++            return false;
++        }
++    }
++
++    /**
++     * Adds the list of exemptions from hidden API access enforcement.
++     *
++     * @param signaturePrefixes A list of class signature prefixes. Each item in the list is a prefix match on the type
++     *                          signature of a blacklisted API. All matching APIs are treated as if they were on
++     *                          the whitelist: access permitted, and no logging..
++     * @return whether the operation is successful
++     */
++    public static boolean addHiddenApiExemptions(String... signaturePrefixes) {
++        Helper.signaturePrefixes.addAll(Arrays.asList(signaturePrefixes));
++        String[] strings = new String[Helper.signaturePrefixes.size()];
++        Helper.signaturePrefixes.toArray(strings);
++        return setHiddenApiExemptions(strings);
++    }
++
++    /**
++     * Clear the list of exemptions from hidden API access enforcement.
++     * Android runtime will cache access flags, so if a hidden API has been accessed unrestrictedly,
++     * running this method will not restore the restriction on it.
++     *
++     * @return whether the operation is successful
++     */
++    public static boolean clearHiddenApiExemptions() {
++        Helper.signaturePrefixes.clear();
++        return setHiddenApiExemptions();
++    }
++}
+diff --git a/android-app/src/org/lsposed/hiddenapibypass/library/BuildConfig.java b/android-app/src/org/lsposed/hiddenapibypass/library/BuildConfig.java
+new file mode 100644
+index 0000000..135719d
+--- /dev/null
++++ b/android-app/src/org/lsposed/hiddenapibypass/library/BuildConfig.java
+@@ -0,0 +1,10 @@
++// Stub for the Gradle-generated org.lsposed.hiddenapibypass.library.BuildConfig
++// that upstream's build produces. Only DEBUG is used (log guards), and this
++// test build never enables it.
++package org.lsposed.hiddenapibypass.library;
++
++public final class BuildConfig {
++    public static final boolean DEBUG = false;
++
++    private BuildConfig() {}
++}
+diff --git a/android-app/stub-src/README.md b/android-app/stub-src/README.md
+new file mode 100644
+index 0000000..cb3ef57
+--- /dev/null
++++ b/android-app/stub-src/README.md
+@@ -0,0 +1,24 @@
++# android-app/stub-src — compile-only stubs for hidden platform classes
++
++This directory holds compile-time-only stub sources for platform classes
++that the vendored HiddenApiBypass library references but that are not in
++`android.jar`:
++
++- `dalvik/system/VMRuntime.java` — hidden class, not in the SDK stubs.
++  Upstream (LSPosed/AndroidHiddenApiBypass, `stub/`) ships it as package
++  `stub.dalvik.system` and rewrites the reference to `dalvik.system` with
++  ASM bytecode remapping at packaging time. This build has no such step, so
++  the stub lives directly under its real package name here.
++- `sun.misc.Unsafe` needs **no** stub: the real JDK class is on javac's
++  default classpath for the `-source 17 -target 17` app compilation.
++
++Rules:
++
++1. These files are compiled ONLY into a throwaway directory that is added
++   to the app javac `-classpath` (see `compile-java.ps1` and
++   `compile-check.sh`). They are NEVER copied into the APK's classes
++   directory and NEVER packaged into `classes.dex`.
++2. At runtime the real boot-classpath classes are used (parent-first class
++   loading); the stub method bodies (which throw) must never execute.
++3. If a stub is missing or wrong, the app compilation fails loudly at the
++   `HiddenApiBypass` reference — it cannot silently produce a broken APK.
+diff --git a/android-app/stub-src/dalvik/system/VMRuntime.java b/android-app/stub-src/dalvik/system/VMRuntime.java
+new file mode 100644
+index 0000000..63eb64f
+--- /dev/null
++++ b/android-app/stub-src/dalvik/system/VMRuntime.java
+@@ -0,0 +1,17 @@
++// Compile-only stub for the hidden platform class dalvik.system.VMRuntime.
++// Upstream (LSPosed/AndroidHiddenApiBypass, stub/) ships this as package
++// stub.dalvik.system and rewrites the reference to dalvik.system at packaging
++// time with ASM remapping. This build has no such step, so the stub lives
++// directly under its real package name here -- but it is compiled ONLY into
++// a throwaway classpath directory (see compile-java.ps1) and is NEVER
++// packaged into the APK: at runtime the real boot-classpath VMRuntime is
++// used. Method bodies are stubs and must never execute.
++package dalvik.system;
++
++@SuppressWarnings("unused")
++public class VMRuntime {
++    public static VMRuntime getRuntime() {
++        throw new IllegalArgumentException("stub");
++    }
++    public native void setHiddenApiExemptions(String[] signaturePrefixes);
++}
 diff --git a/tools/windows-reassessment/android-owner/AvfOwnerBridge.java b/tools/windows-reassessment/android-owner/AvfOwnerBridge.java
 index 05e0990..d9ee561 100644
 --- a/tools/windows-reassessment/android-owner/AvfOwnerBridge.java
