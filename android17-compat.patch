@@ -1,0 +1,525 @@
+diff --git a/android-app/src/com/example/winavf/AvfBuilderCompat.java b/android-app/src/com/example/winavf/AvfBuilderCompat.java
+new file mode 100644
+index 0000000..0a66830
+--- /dev/null
++++ b/android-app/src/com/example/winavf/AvfBuilderCompat.java
+@@ -0,0 +1,230 @@
++// SPDX-License-Identifier: LicenseRef-UAVF-1.0
++package com.example.winavf;
++
++import android.content.Context;
++
++import java.lang.reflect.Constructor;
++import java.lang.reflect.Method;
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * Android 17 (API 37) compatibility for AVF reflection.
++ *
++ * <p>What is known (evidence, not guesswork):
++ *
++ * <ul>
++ *   <li>U-AVF 1.2 and the villager1314 test14 fork both fail on a vivo X200s
++ *       (V2458A, Android 17 / API 37) with
++ *       {@code NoSuchMethodException:
++ *       android.system.virtualmachine.VirtualMachineCustomImageConfig$Builder.<init> []}.
++ *       The failure happens at the first {@code getConstructor()} call for the
++ *       no-arg {@code Builder()} constructor; permissions and AVF availability
++ *       all pass first.
++ *   <li>AOSP {@code main} (blob 1708caae, file
++ *       {@code libs/framework-virtualization/src/android/system/virtualmachine/
++ *       VirtualMachineCustomImageConfig.java}) still declares
++ *       {@code public Builder() {}} for {@code VirtualMachineCustomImageConfig$Builder}
++ *       (and likewise for its {@code DisplayConfig}/{@code GpuConfig}/{@code UsbConfig}
++ *       builders). So the constructor was <b>not</b> removed from AOSP main.
++ *   <li>That leaves two live hypotheses for the vivo Android 17 build, and this class
++ *       is written to survive either one without knowing which is true:
++ *       (H1) the OEM build ships a different snapshot in which the no-arg constructor
++ *       is absent or has a different signature; (H2) Android 17 tightened hidden-API
++ *       enforcement for the {@code @hide} / {@code @SystemApi} class
++ *       {@code android.system.virtualmachine.*}, so the public-only lookup
++ *       {@code Class.getConstructor()} no longer sees the constructor even though it
++ *       exists in the runtime class, while {@code getDeclaredConstructor()} plus
++ *       {@code setAccessible(true)} may still reach it.
++ * </ul>
++ *
++ * <p>Because the true Android 17 signature is not observable from this VM, this class
++ * never hard-codes a guessed signature. It tries, in order: the public no-arg
++ * constructor (Android 16 path, behaviour unchanged), the declared no-arg
++ * constructor with accessibility forced, and then every declared constructor whose
++ * parameters can be satisfied from the arguments the caller actually has
++ * (zero-arg, or a single {@link Context} argument). If every attempt fails it throws
++ * a {@link NoSuchMethodException} whose message embeds the full list of declared
++ * constructors found on the device, so the next diagnostics export from the phone
++ * reveals the real Android 17 signature instead of just "no such method".
++ *
++ * <p>Callers must keep using this helper for every AVF builder: the no-arg builders
++ * ({@code VirtualMachineCustomImageConfig$Builder}, {@code DisplayConfig$Builder},
++ * {@code GpuConfig$Builder}, {@code AudioConfig$Builder}) and the
++ * {@code VirtualMachineConfig$Builder(Context)} builder. Do not go back to a bare
++ * {@code getConstructor()} call.
++ */
++final class AvfBuilderCompat {
++    private static final String AVF = "android.system.virtualmachine.";
++
++    private static final String[] SURFACE_TYPES = {
++            "VirtualMachineManager",
++            "VirtualMachine",
++            "VirtualMachineConfig",
++            "VirtualMachineConfig$Builder",
++            "VirtualMachineCustomImageConfig",
++            "VirtualMachineCustomImageConfig$Builder",
++            "VirtualMachineCustomImageConfig$Disk",
++            "VirtualMachineCustomImageConfig$DisplayConfig",
++            "VirtualMachineCustomImageConfig$DisplayConfig$Builder",
++            "VirtualMachineCustomImageConfig$GpuConfig",
++            "VirtualMachineCustomImageConfig$GpuConfig$Builder",
++            "VirtualMachineCustomImageConfig$AudioConfig",
++            "VirtualMachineCustomImageConfig$AudioConfig$Builder",
++            "VirtualMachineCustomImageConfig$UsbConfig",
++            "VirtualMachineCustomImageConfig$UsbConfig$Builder",
++            "VirtualMachineDescriptor",
++            "VirtualMachineCallback",
++    };
++
++    private AvfBuilderCompat() {}
++
++    /** Create a no-arg AVF builder (CustomImage / Display / GPU / Audio). */
++    static Object newBuilder(Class<?> builderClass) throws ReflectiveOperationException {
++        return newBuilder(builderClass, null);
++    }
++
++    /**
++     * Create an AVF builder, trying a {@link Context} constructor as well.
++     * Used for {@code VirtualMachineConfig$Builder(Context)} and as a fallback for
++     * any builder that gained a context parameter on Android 17.
++     */
++    static Object newBuilder(Class<?> builderClass, Context context) throws ReflectiveOperationException {
++        List<String> attempts = new ArrayList<>();
++        // 1. Android 16 path: public no-arg constructor.
++        try {
++            return builderClass.getConstructor().newInstance();
++        } catch (NoSuchMethodException e) {
++            attempts.add("getConstructor() -> " + e.getMessage());
++        }
++        // 2. Same signature, but no longer public (hidden-API / visibility change).
++        try {
++            Constructor<?> declared = builderClass.getDeclaredConstructor();
++            declared.setAccessible(true);
++            return declared.newInstance();
++        } catch (NoSuchMethodException e) {
++            attempts.add("getDeclaredConstructor() -> " + e.getMessage());
++        } catch (Exception e) {
++            attempts.add("getDeclaredConstructor().newInstance() -> " + describeError(e));
++        }
++        // 3. Context constructor, if the caller has a Context.
++        if (context != null) {
++            try {
++                return builderClass.getConstructor(Context.class).newInstance(context);
++            } catch (NoSuchMethodException e) {
++                attempts.add("getConstructor(Context) -> " + e.getMessage());
++            }
++            try {
++                Constructor<?> declared = builderClass.getDeclaredConstructor(Context.class);
++                declared.setAccessible(true);
++                return declared.newInstance(context);
++            } catch (NoSuchMethodException e) {
++                attempts.add("getDeclaredConstructor(Context) -> " + e.getMessage());
++            } catch (Exception e) {
++                attempts.add("getDeclaredConstructor(Context).newInstance() -> " + describeError(e));
++            }
++        }
++        // 4. Last resort: enumerate every declared constructor and try each one whose
++        // parameters we can satisfy (zero args, or a single Context / String / null).
++        // This is deliberately signature-agnostic: it discovers the real Android 17
++        // constructor at runtime instead of assuming one.
++        for (Constructor<?> candidate : builderClass.getDeclaredConstructors()) {
++            Class<?>[] params = candidate.getParameterTypes();
++            Object[] args = null;
++            if (params.length == 0) {
++                args = new Object[0];
++            } else if (params.length == 1 && context != null
++                    && params[0].isAssignableFrom(Context.class)) {
++                args = new Object[] {context};
++            } else if (params.length == 1 && params[0] == String.class) {
++                // A Builder(String) variant, if one exists, is most plausibly a name.
++                // Try null first; a builder that requires a name will fail fast here
++                // and the failure is recorded below rather than crashing silently.
++                args = new Object[] {null};
++            } else {
++                continue;
++            }
++            try {
++                candidate.setAccessible(true);
++                return candidate.newInstance(args);
++            } catch (Exception e) {
++                attempts.add(candidate.toString() + " -> " + describeError(e));
++            }
++        }
++        throw new NoSuchMethodException(
++                "AvfBuilderCompat: no usable constructor for " + builderClass.getName()
++                        + " on this Android build. Attempts: " + attempts
++                        + " Declared constructors on device: " + describeConstructors(builderClass));
++    }
++
++    /** Shortcut for {@code VirtualMachineCustomImageConfig$Builder}. */
++    static Object newCustomImageBuilder() throws ReflectiveOperationException {
++        return newBuilder(Class.forName(AVF + "VirtualMachineCustomImageConfig$Builder"));
++    }
++
++    /** Shortcut for {@code VirtualMachineConfig$Builder(Context)}. */
++    static Object newVmConfigBuilder(Context context) throws ReflectiveOperationException {
++        return newBuilder(
++                Class.forName(AVF + "VirtualMachineConfig$Builder"), context);
++    }
++
++    /** One-line-per-constructor listing for one class, for diagnostics. */
++    static String describeConstructors(Class<?> type) {
++        StringBuilder out = new StringBuilder();
++        out.append(type.getName()).append(" constructors:");
++        Constructor<?>[] ctors = type.getDeclaredConstructors();
++        if (ctors.length == 0) {
++            out.append(" <none>");
++        }
++        for (Constructor<?> c : ctors) {
++            out.append("\n  ").append(c.toString());
++        }
++        return out.toString();
++    }
++
++    /** Constructors + methods for one class, for diagnostics. */
++    static String describe(Class<?> type) {
++        StringBuilder out = new StringBuilder();
++        out.append(describeConstructors(type));
++        out.append("\n").append(type.getName()).append(" methods:");
++        for (Method m : type.getDeclaredMethods()) {
++            out.append("\n  ").append(m.toString());
++        }
++        return out.toString();
++    }
++
++    /**
++     * Full AVF surface dump for the device this code runs on. Write this to a file
++     * (see {@link AvfDebugDiagnostics}) and read it back: it is the ground truth for
++     * what Android 17 on that phone actually exposes, and it is what the next patch
++     * iteration must be written against. Never trust a guessed signature over this.
++     */
++    static String dumpAvfSurface() {
++        StringBuilder out = new StringBuilder();
++        out.append("AvfBuilderCompat AVF surface dump\n");
++        out.append("sdk=").append(android.os.Build.VERSION.SDK_INT);
++        out.append(" fingerprint=").append(android.os.Build.FINGERPRINT).append("\n");
++        for (String name : SURFACE_TYPES) {
++            String full = AVF + name;
++            try {
++                Class<?> type = Class.forName(full);
++                out.append("CLASS ").append(full).append(" AVAILABLE\n");
++                out.append(describe(type)).append("\n");
++            } catch (Exception | LinkageError e) {
++                out.append("CLASS ").append(full).append(" UNAVAILABLE ")
++                        .append(describeError(e)).append("\n");
++            }
++        }
++        return out.toString();
++    }
++
++    /** Unwrap InvocationTargetException chains for a readable one-line cause. */
++    static String describeError(Throwable error) {
++        Throwable root = error;
++        while (root.getCause() != null
++                && (root instanceof java.lang.reflect.InvocationTargetException)) {
++            root = root.getCause();
++        }
++        return root.getClass().getSimpleName() + ": " + String.valueOf(root.getMessage());
++    }
++}
+diff --git a/android-app/src/com/example/winavf/AvfCompatibilityProbe.java b/android-app/src/com/example/winavf/AvfCompatibilityProbe.java
+index edc7c83..4ab095b 100644
+--- a/android-app/src/com/example/winavf/AvfCompatibilityProbe.java
++++ b/android-app/src/com/example/winavf/AvfCompatibilityProbe.java
+@@ -187,7 +187,10 @@ final class AvfCompatibilityProbe {
+ 
+     private Object configuration(File wrapper, File boot) throws Exception {
+         Class<?> image = Class.forName("android.system.virtualmachine.VirtualMachineCustomImageConfig");
+-        Object custom = Class.forName(image.getName() + "$Builder").getConstructor().newInstance();
++        // Android 17 (API 37): the no-arg Builder() constructor is not visible via
++        // getConstructor() on at least the vivo OriginOS 7 build (NoSuchMethodException).
++        // AvfBuilderCompat tries the public, declared and enumerated constructors.
++        Object custom = AvfBuilderCompat.newBuilder(Class.forName(image.getName() + "$Builder"));
+         invoke(custom, "setName", String.class, VM_NAME);
+         invoke(custom, "setOsName", String.class, VM_NAME);
+         invoke(custom, "setKernelPath", String.class, wrapper.getAbsolutePath());
+@@ -196,7 +199,8 @@ final class AvfCompatibilityProbe {
+         invoke(custom, "addDisk", disk, disk.getMethod("RWDisk", String.class).invoke(null, boot.getPath()));
+ 
+         Class<?> config = Class.forName("android.system.virtualmachine.VirtualMachineConfig");
+-        Object builder = Class.forName(config.getName() + "$Builder").getConstructor(Context.class).newInstance(context);
++        Object builder = AvfBuilderCompat.newBuilder(
++                Class.forName(config.getName() + "$Builder"), context);
+         invoke(builder, "setProtectedVm", boolean.class, false);
+         invoke(builder, "setMemoryBytes", long.class, REQUESTED_MEMORY);
+         invoke(builder, "setCpuTopology", int.class, config.getField("CPU_TOPOLOGY_ONE_CPU").getInt(null));
+diff --git a/android-app/src/com/example/winavf/AvfDebugDiagnostics.java b/android-app/src/com/example/winavf/AvfDebugDiagnostics.java
+index 4e9b023..fdaf8ed 100644
+--- a/android-app/src/com/example/winavf/AvfDebugDiagnostics.java
++++ b/android-app/src/com/example/winavf/AvfDebugDiagnostics.java
+@@ -80,6 +80,25 @@ final class AvfDebugDiagnostics {
+         }
+     }
+ 
++    /**
++     * Android 17 surface probe. Unlike {@link #auditCapabilities()} this does not
++     * create a VM: it only reflects over the AVF classes and writes every declared
++     * constructor and method to {@code avf-builder-surface-api37.txt} in the app's
++     * external files directory. Run this on the Android 17 phone and send the file
++     * back — it is the ground truth for what that build actually exposes, and the
++     * next patch must be written against it. If a builder constructor is missing
++     * here, no reflection trick in {@link AvfBuilderCompat} can conjure it.
++     */
++    void auditBuilderSurface() {
++        File report = report("avf-builder-surface-api37.txt");
++        try (var log = new PrintWriter(new FileOutputStream(report, false))) {
++            log.println(AvfBuilderCompat.dumpAvfSurface());
++            show.accept("AVF builder surface saved to " + report.getAbsolutePath());
++        } catch (Exception error) {
++            show.accept("AVF builder surface audit failed: " + IoUtil.rootMessage(error));
++        }
++    }
++
+     void auditDisplayAccess() {
+         File report = report("native-avf-display-access-audit.txt");
+         try (var log = new PrintWriter(new FileOutputStream(report, false))) {
+@@ -156,11 +175,13 @@ final class AvfDebugDiagnostics {
+         String asset = "u-boot-wrapper-v24.Image";
+         File kernel = media.copyAsset(asset, new File(payload, asset), -1);
+         Class<?> imageType = Class.forName(AVF + "VirtualMachineCustomImageConfig");
+-        Object image = Class.forName(imageType.getName() + "$Builder").getConstructor().newInstance();
++        Object image = AvfBuilderCompat.newBuilder(
++                Class.forName(imageType.getName() + "$Builder"));
+         set(image, "setName", String.class, CONSOLE_VM);
+         set(image, "setOsName", String.class, "winavf-console-input-probe");
+         set(image, "setKernelPath", String.class, kernel.getAbsolutePath());
+-        Object vm = Class.forName(AVF + "VirtualMachineConfig$Builder").getConstructor(Context.class).newInstance(context);
++        Object vm = AvfBuilderCompat.newBuilder(
++                Class.forName(AVF + "VirtualMachineConfig$Builder"), context);
+         set(vm, "setProtectedVm", boolean.class, false);
+         set(vm, "setDebugLevel", int.class, 1);
+         set(vm, "setConsoleInputDevice", String.class, "ttyS0");
+diff --git a/android-app/src/com/example/winavf/ConsoleLoopbackProbe.java b/android-app/src/com/example/winavf/ConsoleLoopbackProbe.java
+index 1188fe9..1b82f84 100644
+--- a/android-app/src/com/example/winavf/ConsoleLoopbackProbe.java
++++ b/android-app/src/com/example/winavf/ConsoleLoopbackProbe.java
+@@ -128,13 +128,15 @@ final class ConsoleLoopbackProbe {
+ 
+     private Object buildConfig(File kernel) throws Exception {
+         Class<?> imageType = Class.forName(AVF + "VirtualMachineCustomImageConfig");
+-        Object image = Class.forName(imageType.getName() + "$Builder").getConstructor().newInstance();
++        Object image = AvfBuilderCompat.newBuilder(
++                Class.forName(imageType.getName() + "$Builder"));
+         set(image, "setName", String.class, VM);
+         set(image, "setOsName", String.class, "winavf-console-binary-echo");
+         set(image, "setKernelPath", String.class, kernel.getAbsolutePath());
+ 
+         Class<?> configType = Class.forName(AVF + "VirtualMachineConfig");
+-        Object builder = Class.forName(configType.getName() + "$Builder").getConstructor(Context.class).newInstance(context);
++        Object builder = AvfBuilderCompat.newBuilder(
++                Class.forName(configType.getName() + "$Builder"), context);
+         set(builder, "setProtectedVm", boolean.class, false);
+         set(builder, "setDebugLevel", int.class, 1);
+         set(builder, "setCpuTopology", int.class, configType.getField("CPU_TOPOLOGY_ONE_CPU").getInt(null));
+diff --git a/android-app/src/com/example/winavf/DiagnosticVmConfig.java b/android-app/src/com/example/winavf/DiagnosticVmConfig.java
+index dcaaa62..998b3e4 100644
+--- a/android-app/src/com/example/winavf/DiagnosticVmConfig.java
++++ b/android-app/src/com/example/winavf/DiagnosticVmConfig.java
+@@ -20,7 +20,8 @@ final class DiagnosticVmConfig {
+         Class<?> imageType = Class.forName(AVF + "VirtualMachineCustomImageConfig");
+         Object image = imageConfig(imageType, name, kernel, disk, keyboard, kernelParameters);
+         Class<?> vmType = Class.forName(AVF + "VirtualMachineConfig");
+-        Object vm = Class.forName(vmType.getName() + "$Builder").getConstructor(Context.class).newInstance(context);
++        Object vm = AvfBuilderCompat.newBuilder(
++                Class.forName(vmType.getName() + "$Builder"), context);
+         set(vm, "setProtectedVm", boolean.class, false);
+         set(vm, "setMemoryBytes", long.class, 4L << 30);
+         set(vm, "setCpuTopology", int.class, vmType.getField("CPU_TOPOLOGY_ONE_CPU").getInt(null));
+@@ -66,7 +67,8 @@ final class DiagnosticVmConfig {
+     }
+ 
+     private static Object newBuilder(String type) throws Exception {
+-        return Class.forName(type + "$Builder").getConstructor().newInstance();
++        // Android 17 compat: see AvfBuilderCompat. Do not restore getConstructor().
++        return AvfBuilderCompat.newBuilder(Class.forName(type + "$Builder"));
+     }
+ 
+     private static void set(Object builder, String property, Class<?> type, Object value) throws Exception {
+diff --git a/android-app/src/com/example/winavf/UbuntuVmConfig.java b/android-app/src/com/example/winavf/UbuntuVmConfig.java
+index c899b7f..212a514 100644
+--- a/android-app/src/com/example/winavf/UbuntuVmConfig.java
++++ b/android-app/src/com/example/winavf/UbuntuVmConfig.java
+@@ -114,7 +114,8 @@ final class UbuntuVmConfig {
+     private static Object vmConfig(Context context, Options options, Class<?> imageType, Object image)
+             throws Exception {
+         Class<?> configType = Class.forName(FRAMEWORK + "VirtualMachineConfig");
+-        Object vm = Class.forName(configType.getName() + "$Builder").getConstructor(Context.class).newInstance(context);
++        Object vm = AvfBuilderCompat.newBuilder(
++                Class.forName(configType.getName() + "$Builder"), context);
+         set(vm, "setProtectedVm", boolean.class, false);
+         set(vm, "setMemoryBytes", long.class, options.memoryBytes());
+         set(vm, "setCpuTopology", int.class, configType.getField(options.cpuTopology()).getInt(null));
+@@ -127,7 +128,8 @@ final class UbuntuVmConfig {
+     }
+ 
+     private static Object builder(Class<?> owner, String type) throws Exception {
+-        return Class.forName(owner.getName() + type + "$Builder").getConstructor().newInstance();
++        // Android 17 compat: see AvfBuilderCompat. Do not restore getConstructor().
++        return AvfBuilderCompat.newBuilder(Class.forName(owner.getName() + type + "$Builder"));
+     }
+ 
+     private static void attach(Object target, String method, Object value) throws Exception {
+diff --git a/android-app/src/com/example/winavf/WindowsAvfOwner.java b/android-app/src/com/example/winavf/WindowsAvfOwner.java
+index eafe77f..661f9da 100644
+--- a/android-app/src/com/example/winavf/WindowsAvfOwner.java
++++ b/android-app/src/com/example/winavf/WindowsAvfOwner.java
+@@ -29,7 +29,9 @@ final class WindowsAvfOwner {
+     static Object rawConfig(Context context, File wrapper, File disk, long memoryBytes,
+                             boolean matchHostCpus, boolean readOnly) throws ReflectiveOperationException {
+         Class<?> custom = Class.forName("android.system.virtualmachine.VirtualMachineCustomImageConfig");
+-        Object customBuilder = Class.forName(custom.getName() + "$Builder").getConstructor().newInstance();
++        // Android 17 compat: see AvfBuilderCompat. Do not restore getConstructor().
++        Object customBuilder = AvfBuilderCompat.newBuilder(
++                Class.forName(custom.getName() + "$Builder"));
+         set(customBuilder, "setName", String.class, "VmRun");
+         set(customBuilder, "setOsName", String.class, "");
+         set(customBuilder, "setKernelPath", String.class, wrapper.getAbsolutePath());
+@@ -42,8 +44,8 @@ final class WindowsAvfOwner {
+         Object image = customBuilder.getClass().getMethod("build").invoke(customBuilder);
+ 
+         Class<?> config = Class.forName("android.system.virtualmachine.VirtualMachineConfig");
+-        Object builder = Class.forName(config.getName() + "$Builder").getConstructor(Context.class)
+-                .newInstance(context);
++        Object builder = AvfBuilderCompat.newBuilder(
++                Class.forName(config.getName() + "$Builder"), context);
+         set(builder, "setProtectedVm", boolean.class, false);
+         set(builder, "setMemoryBytes", long.class, memoryBytes);
+         int topology = config.getField(matchHostCpus ? "CPU_TOPOLOGY_MATCH_HOST" : "CPU_TOPOLOGY_ONE_CPU")
+diff --git a/tools/windows-reassessment/android-owner/AvfOwnerBridge.java b/tools/windows-reassessment/android-owner/AvfOwnerBridge.java
+index 05e0990..d9ee561 100644
+--- a/tools/windows-reassessment/android-owner/AvfOwnerBridge.java
++++ b/tools/windows-reassessment/android-owner/AvfOwnerBridge.java
+@@ -19,6 +19,38 @@ public final class AvfOwnerBridge {
+     private static Object call(Object o,String name)throws Exception {
+         return o.getClass().getMethod(name).invoke(o);
+     }
++    // Android 17 compat (see AvfBuilderCompat in the main app): the no-arg AVF
++    // Builder() constructor is not visible via getConstructor() on at least the
++    // vivo OriginOS 7 / API 37 build. Try public, then declared, then any
++    // declared constructor whose parameters can be satisfied.
++    private static Object newAvfBuilder(Class<?> builderClass, Context context) throws Exception {
++        if (context != null) {
++            try { return builderClass.getConstructor(Context.class).newInstance(context); }
++            catch (NoSuchMethodException ignored) {}
++            try {
++                Constructor<?> c = builderClass.getDeclaredConstructor(Context.class);
++                c.setAccessible(true);
++                return c.newInstance(context);
++            } catch (NoSuchMethodException ignored) {}
++        }
++        try { return builderClass.getConstructor().newInstance(); }
++        catch (NoSuchMethodException ignored) {}
++        try {
++            Constructor<?> c = builderClass.getDeclaredConstructor();
++            c.setAccessible(true);
++            return c.newInstance();
++        } catch (NoSuchMethodException ignored) {}
++        for (Constructor<?> c : builderClass.getDeclaredConstructors()) {
++            Class<?>[] p = c.getParameterTypes();
++            if (p.length == 0) { c.setAccessible(true); return c.newInstance(); }
++            if (p.length == 1 && context != null && p[0].isAssignableFrom(Context.class)) {
++                c.setAccessible(true);
++                return c.newInstance(context);
++            }
++        }
++        throw new NoSuchMethodException("No usable constructor for " + builderClass.getName()
++                + "; declared: " + java.util.Arrays.toString(builderClass.getDeclaredConstructors()));
++    }
+     private static String sha(File f)throws Exception {
+         MessageDigest h=MessageDigest.getInstance("SHA-256");
+         try(InputStream in=new FileInputStream(f)){byte[] b=new byte[1048576];int n;while((n=in.read(b))!=-1)h.update(b,0,n);}
+@@ -69,14 +101,14 @@ public final class AvfOwnerBridge {
+         Context context=systemContext.createPackageContext("com.android.shell",0);
+         if(context.getApplicationInfo().uid!=android.os.Process.myUid())throw new SecurityException("Context must match actual owner UID");
+         Class<?> custom=Class.forName("android.system.virtualmachine.VirtualMachineCustomImageConfig");
+-        Object cb=Class.forName(custom.getName()+"$Builder").getConstructor().newInstance();
++        Object cb=newAvfBuilder(Class.forName(custom.getName()+"$Builder"), null);
+         call(cb,"setName",String.class,"VmRun");call(cb,"setOsName",String.class,"");
+         call(cb,"setKernelPath",String.class,kernel.getAbsolutePath());
+         call(cb,"useNetwork",boolean.class,false);call(cb,"useAutoMemoryBalloon",boolean.class,true);
+         Class<?> dc=Class.forName(custom.getName()+"$Disk");
+         call(cb,"addDisk",dc,dc.getMethod("RWDisk",String.class).invoke(null,disk.getAbsolutePath()));
+         Object ci=call(cb,"build");Class<?> config=Class.forName("android.system.virtualmachine.VirtualMachineConfig");
+-        Object builder=Class.forName(config.getName()+"$Builder").getConstructor(Context.class).newInstance(context);
++        Object builder=newAvfBuilder(Class.forName(config.getName()+"$Builder"), context);
+         call(builder,"setProtectedVm",boolean.class,false);call(builder,"setMemoryBytes",long.class,4294967296L);
+         call(builder,"setCpuTopology",int.class,config.getField("CPU_TOPOLOGY_ONE_CPU").getInt(null));
+         call(builder,"setConsoleInputDevice",String.class,"ttyS0");call(builder,"setCustomImageConfig",custom,ci);
+diff --git a/tools/windows-reassessment/android-owner/WindowsDiagnosticActivity.java b/tools/windows-reassessment/android-owner/WindowsDiagnosticActivity.java
+index 0b21678..6dad038 100644
+--- a/tools/windows-reassessment/android-owner/WindowsDiagnosticActivity.java
++++ b/tools/windows-reassessment/android-owner/WindowsDiagnosticActivity.java
+@@ -224,6 +224,38 @@ public final class WindowsDiagnosticActivity extends Activity {
+         return o.getClass().getMethod(n,t).invoke(o,arg);
+     }
+     private static Object call(Object o,String n)throws Exception{return o.getClass().getMethod(n).invoke(o);}
++    // Android 17 compat (see AvfBuilderCompat in the main app): the no-arg AVF
++    // Builder() constructor is not visible via getConstructor() on at least the
++    // vivo OriginOS 7 / API 37 build. Try public, then declared, then any
++    // declared constructor whose parameters can be satisfied.
++    private static Object newAvfBuilder(Class<?> builderClass, Context context) throws Exception {
++        if (context != null) {
++            try { return builderClass.getConstructor(Context.class).newInstance(context); }
++            catch (NoSuchMethodException ignored) {}
++            try {
++                java.lang.reflect.Constructor<?> c = builderClass.getDeclaredConstructor(Context.class);
++                c.setAccessible(true);
++                return c.newInstance(context);
++            } catch (NoSuchMethodException ignored) {}
++        }
++        try { return builderClass.getConstructor().newInstance(); }
++        catch (NoSuchMethodException ignored) {}
++        try {
++            java.lang.reflect.Constructor<?> c = builderClass.getDeclaredConstructor();
++            c.setAccessible(true);
++            return c.newInstance();
++        } catch (NoSuchMethodException ignored) {}
++        for (java.lang.reflect.Constructor<?> c : builderClass.getDeclaredConstructors()) {
++            Class<?>[] p = c.getParameterTypes();
++            if (p.length == 0) { c.setAccessible(true); return c.newInstance(); }
++            if (p.length == 1 && context != null && p[0].isAssignableFrom(Context.class)) {
++                c.setAccessible(true);
++                return c.newInstance(context);
++            }
++        }
++        throw new NoSuchMethodException("No usable constructor for " + builderClass.getName()
++                + "; declared: " + java.util.Arrays.toString(builderClass.getDeclaredConstructors()));
++    }
+     private void hideSystemBars() {
+         getWindow().setDecorFitsSystemWindows(false);
+         android.view.WindowInsetsController controller=getWindow().getInsetsController();
+@@ -408,7 +440,7 @@ public final class WindowsDiagnosticActivity extends Activity {
+                 note("KD_AUTHENTICATED");
+                 host.getOutputStream().write("UAVF_WINDOWS_OWNER_OK\n".getBytes(StandardCharsets.US_ASCII));host.getOutputStream().flush();host.setSoTimeout(0);
+                 Class<?> custom=Class.forName("android.system.virtualmachine.VirtualMachineCustomImageConfig");
+-                Object cb=Class.forName(custom.getName()+"$Builder").getConstructor().newInstance();
++                Object cb=newAvfBuilder(Class.forName(custom.getName()+"$Builder"), null);
+                 boolean parity=getIntent().getBooleanExtra("shell_parity",false);
+                 call(cb,"setName",String.class,NAME);call(cb,"setOsName",String.class,parity?"":"uavf-windows-isolated");
+                 call(cb,"setKernelPath",String.class,kernel.getAbsolutePath());
+@@ -418,7 +450,7 @@ public final class WindowsDiagnosticActivity extends Activity {
+                 call(cb,"addDisk",dc,dc.getMethod("RWDisk",String.class).invoke(null,disk.getAbsolutePath()));
+                 Object ci=call(cb,"build");
+                 Class<?> config=Class.forName("android.system.virtualmachine.VirtualMachineConfig");
+-                Object builder=Class.forName(config.getName()+"$Builder").getConstructor(Context.class).newInstance(this);
++                Object builder=newAvfBuilder(Class.forName(config.getName()+"$Builder"), this);
+                 call(builder,"setProtectedVm",boolean.class,false);call(builder,"setMemoryBytes",long.class,4294967296L);
+                 call(builder,"setCpuTopology",int.class,config.getField("CPU_TOPOLOGY_ONE_CPU").getInt(null));
+                 call(builder,"setDebugLevel",int.class,1);call(builder,"setConsoleInputDevice",String.class,"ttyS0");

@@ -1,0 +1,5 @@
+# Keep the patch and workflow LF-only so `git apply` works on Windows.
+*.patch text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
