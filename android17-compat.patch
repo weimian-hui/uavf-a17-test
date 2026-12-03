@@ -1,9 +1,9 @@
 diff --git a/android-app/src/com/example/winavf/AvfBuilderCompat.java b/android-app/src/com/example/winavf/AvfBuilderCompat.java
 new file mode 100644
-index 0000000..0a66830
+index 0000000..bbcecfe
 --- /dev/null
 +++ b/android-app/src/com/example/winavf/AvfBuilderCompat.java
-@@ -0,0 +1,230 @@
+@@ -0,0 +1,237 @@
 +// SPDX-License-Identifier: LicenseRef-UAVF-1.0
 +package com.example.winavf;
 +
@@ -221,6 +221,13 @@ index 0000000..0a66830
 +                        .append(describeError(e)).append("\n");
 +            }
 +        }
++        // v2: which of the direct/bundle entry points does THIS build expose?
++        // This is the section v3 must be written against.
++        try {
++            out.append(AvfDirectConfig.probeEntryPoints());
++        } catch (Exception | LinkageError e) {
++            out.append("ENTRY POINTS: probe failed ").append(describeError(e)).append("\n");
++        }
 +        return out.toString();
 +    }
 +
@@ -235,12 +242,82 @@ index 0000000..0a66830
 +    }
 +}
 diff --git a/android-app/src/com/example/winavf/AvfCompatibilityProbe.java b/android-app/src/com/example/winavf/AvfCompatibilityProbe.java
-index edc7c83..4ab095b 100644
+index edc7c83..1d21847 100644
 --- a/android-app/src/com/example/winavf/AvfCompatibilityProbe.java
 +++ b/android-app/src/com/example/winavf/AvfCompatibilityProbe.java
-@@ -187,7 +187,10 @@ final class AvfCompatibilityProbe {
+@@ -65,6 +65,9 @@ final class AvfCompatibilityProbe {
+         boolean created = false, booted = false, memory = false, storage = false, vsock = false;
+         long bytes = 0;
+         String details = "All required AVF checks passed.";
++        // v2: surface audit result, filled in once AVF is known present. It is
++        // appended to DETAILS at the single return below, success or failure.
++        String surfaceAudit = "not-run";
+         CompatibilityStatus status = CompatibilityStatus.INSUFFICIENT_DATA;
+         try {
+             Class<?> managerType = Class.forName("android.system.virtualmachine.VirtualMachineManager");
+@@ -84,6 +87,11 @@ final class AvfCompatibilityProbe {
+                     throw new IOException("A compatibility VM is already running.");
+                 invoke(manager, "delete", String.class, VM_NAME);
+             }
++            // v2: dump the real AVF surface of THIS build to
++            // avf-builder-surface-api37.txt before trying to create a VM.
++            // Best effort and never fatal: the file is the ground truth for
++            // the next patch iteration, whatever happens below.
++            surfaceAudit = AvfDebugDiagnostics.auditBuilderSurfaceFile(context);
+             directory = Files.createTempDirectory(context.getCacheDir().toPath(), "avf-compat-").toFile();
+             File wrapper = new File(directory, "wrapper.Image");
+             File boot = new File(directory, "boot.img");
+@@ -178,6 +186,10 @@ final class AvfCompatibilityProbe {
+                 }
+             }
+         }
++        // v2: which route built the config (builder / direct / bundle) and
++        // where the surface dump went, so the exported diagnostics file
++        // answers both questions without a second run.
++        details += " ROUTE=" + AvfDirectConfig.lastRoute() + " SURFACE_AUDIT=" + surfaceAudit;
+         return new Result(status, created, booted, memory, storage, vsock, bytes, details);
+     }
+ 
+@@ -186,8 +198,47 @@ final class AvfCompatibilityProbe {
+     }
  
      private Object configuration(File wrapper, File boot) throws Exception {
++        try {
++            return configurationBuilder(wrapper, boot);
++        } catch (Exception builderError) {
++            // v2: the Builder has no usable constructor on this Android 17
++            // build (v1 diagnostics: declared constructors <none>). Build the
++            // same config without any Builder — direct constructors first,
++            // then the PersistableBundle route (see AvfDirectConfig).
++            AvfDirectConfig.ImageSpec image = new AvfDirectConfig.ImageSpec();
++            image.name = VM_NAME;
++            image.osName = VM_NAME;
++            image.kernelPath = wrapper.getAbsolutePath();
++            image.autoMemoryBalloon = false;
++            image.disks.add(new AvfDirectConfig.DiskSpec(boot.getPath(), true));
++            AvfDirectConfig.VmSpec vm = new AvfDirectConfig.VmSpec();
++            vm.protectedVmSet = true;
++            vm.protectedVm = false;
++            vm.memoryBytes = REQUESTED_MEMORY;
++            try {
++                vm.cpuTopology = Class.forName("android.system.virtualmachine.VirtualMachineConfig")
++                        .getField("CPU_TOPOLOGY_ONE_CPU").getInt(null);
++            } catch (Exception ignored) {
++                vm.cpuTopology = 0; // CPU_TOPOLOGY_ONE_CPU in AOSP main
++            }
++            vm.debugLevel = 1;
++            vm.vmOutputCaptured = true;
++            vm.consoleInputDevice = "ttyS0";
++            try {
++                return AvfDirectConfig.buildVmConfig(context, image, vm);
++            } catch (Exception directError) {
++                throw new Exception("Builder: " + AvfBuilderCompat.describeError(builderError)
++                        + " | Direct/bundle: " + AvfBuilderCompat.describeError(directError));
++            }
++        }
++    }
++
++    private Object configurationBuilder(File wrapper, File boot) throws Exception {
          Class<?> image = Class.forName("android.system.virtualmachine.VirtualMachineCustomImageConfig");
 -        Object custom = Class.forName(image.getName() + "$Builder").getConstructor().newInstance();
 +        // Android 17 (API 37): the no-arg Builder() constructor is not visible via
@@ -250,7 +327,7 @@ index edc7c83..4ab095b 100644
          invoke(custom, "setName", String.class, VM_NAME);
          invoke(custom, "setOsName", String.class, VM_NAME);
          invoke(custom, "setKernelPath", String.class, wrapper.getAbsolutePath());
-@@ -196,7 +199,8 @@ final class AvfCompatibilityProbe {
+@@ -196,7 +247,8 @@ final class AvfCompatibilityProbe {
          invoke(custom, "addDisk", disk, disk.getMethod("RWDisk", String.class).invoke(null, boot.getPath()));
  
          Class<?> config = Class.forName("android.system.virtualmachine.VirtualMachineConfig");
@@ -260,11 +337,22 @@ index edc7c83..4ab095b 100644
          invoke(builder, "setProtectedVm", boolean.class, false);
          invoke(builder, "setMemoryBytes", long.class, REQUESTED_MEMORY);
          invoke(builder, "setCpuTopology", int.class, config.getField("CPU_TOPOLOGY_ONE_CPU").getInt(null));
+@@ -204,7 +256,9 @@ final class AvfCompatibilityProbe {
+         invoke(builder, "setVmOutputCaptured", boolean.class, true);
+         invoke(builder, "setConsoleInputDevice", String.class, "ttyS0");
+         invoke(builder, "setCustomImageConfig", image, invoke(custom, "build"));
+-        return invoke(builder, "build");
++        Object result = invoke(builder, "build");
++        AvfDirectConfig.note("builder");
++        return result;
+     }
+ 
+     private void copyAsset(String name, File file, long size, String hash) throws Exception {
 diff --git a/android-app/src/com/example/winavf/AvfDebugDiagnostics.java b/android-app/src/com/example/winavf/AvfDebugDiagnostics.java
-index 4e9b023..fdaf8ed 100644
+index 4e9b023..5a0a90f 100644
 --- a/android-app/src/com/example/winavf/AvfDebugDiagnostics.java
 +++ b/android-app/src/com/example/winavf/AvfDebugDiagnostics.java
-@@ -80,6 +80,25 @@ final class AvfDebugDiagnostics {
+@@ -80,6 +80,35 @@ final class AvfDebugDiagnostics {
          }
      }
  
@@ -278,21 +366,56 @@ index 4e9b023..fdaf8ed 100644
 +     * here, no reflection trick in {@link AvfBuilderCompat} can conjure it.
 +     */
 +    void auditBuilderSurface() {
-+        File report = report("avf-builder-surface-api37.txt");
++        show.accept(auditBuilderSurfaceFile(context));
++    }
++
++    /**
++     * v2: static form of {@link #auditBuilderSurface()} so the compatibility
++     * probe can run it without an {@link AvfDebugDiagnostics} instance. Never
++     * throws: returns a one-line note ("... saved to <path>" or
++     * "... failed: <reason>") for the diagnostics DETAILS line.
++     */
++    static String auditBuilderSurfaceFile(Context context) {
++        File report = new File(context.getExternalFilesDir(null), "avf-builder-surface-api37.txt");
 +        try (var log = new PrintWriter(new FileOutputStream(report, false))) {
 +            log.println(AvfBuilderCompat.dumpAvfSurface());
-+            show.accept("AVF builder surface saved to " + report.getAbsolutePath());
++            return "AVF builder surface saved to " + report.getAbsolutePath();
 +        } catch (Exception error) {
-+            show.accept("AVF builder surface audit failed: " + IoUtil.rootMessage(error));
++            return "AVF builder surface audit failed: " + IoUtil.rootMessage(error);
 +        }
 +    }
 +
      void auditDisplayAccess() {
          File report = report("native-avf-display-access-audit.txt");
          try (var log = new PrintWriter(new FileOutputStream(report, false))) {
-@@ -156,11 +175,13 @@ final class AvfDebugDiagnostics {
+@@ -155,18 +184,46 @@ final class AvfDebugDiagnostics {
+         if (!payload.isDirectory() && !payload.mkdirs()) throw new IOException("Cannot create payload directory");
          String asset = "u-boot-wrapper-v24.Image";
          File kernel = media.copyAsset(asset, new File(payload, asset), -1);
++        try {
++            return consoleConfigBuilder(kernel);
++        } catch (Exception builderError) {
++            // v2: Builder() has no usable constructor on this Android 17 build.
++            AvfDirectConfig.ImageSpec image = new AvfDirectConfig.ImageSpec();
++            image.name = CONSOLE_VM;
++            image.osName = "winavf-console-input-probe";
++            image.kernelPath = kernel.getAbsolutePath();
++            AvfDirectConfig.VmSpec vm = new AvfDirectConfig.VmSpec();
++            vm.protectedVmSet = true;
++            vm.protectedVm = false;
++            vm.debugLevel = 1;
++            vm.consoleInputDevice = "ttyS0";
++            vm.vmConsoleInputSupported = true;
++            try {
++                return AvfDirectConfig.buildVmConfig(context, image, vm);
++            } catch (Exception directError) {
++                throw new Exception("Builder: " + AvfBuilderCompat.describeError(builderError)
++                        + " | Direct/bundle: " + AvfBuilderCompat.describeError(directError));
++            }
++        }
++    }
++
++    private Object consoleConfigBuilder(File kernel) throws Exception {
          Class<?> imageType = Class.forName(AVF + "VirtualMachineCustomImageConfig");
 -        Object image = Class.forName(imageType.getName() + "$Builder").getConstructor().newInstance();
 +        Object image = AvfBuilderCompat.newBuilder(
@@ -306,13 +429,760 @@ index 4e9b023..fdaf8ed 100644
          set(vm, "setProtectedVm", boolean.class, false);
          set(vm, "setDebugLevel", int.class, 1);
          set(vm, "setConsoleInputDevice", String.class, "ttyS0");
+         set(vm, "setVmConsoleInputSupported", boolean.class, true);
+         set(vm, "setCustomImageConfig", imageType, image.getClass().getMethod("build").invoke(image));
+-        return vm.getClass().getMethod("build").invoke(vm);
++        Object config = vm.getClass().getMethod("build").invoke(vm);
++        AvfDirectConfig.note("builder");
++        return config;
+     }
+ 
+     private static void set(Object object, String method, Class<?> type, Object value) throws Exception {
+diff --git a/android-app/src/com/example/winavf/AvfDirectConfig.java b/android-app/src/com/example/winavf/AvfDirectConfig.java
+new file mode 100644
+index 0000000..641e629
+--- /dev/null
++++ b/android-app/src/com/example/winavf/AvfDirectConfig.java
+@@ -0,0 +1,688 @@
++// SPDX-License-Identifier: LicenseRef-UAVF-1.0
++package com.example.winavf;
++
++import android.content.Context;
++import android.os.PersistableBundle;
++
++import java.io.File;
++import java.lang.reflect.Array;
++import java.lang.reflect.Constructor;
++import java.lang.reflect.Method;
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * Android 17 (API 37) compatibility, v2: build AVF configs WITHOUT the
++ * {@code Builder()} constructors.
++ *
++ * <p>Why v2 exists (evidence from the v1 test build 1.2-a17-test1/16 on a vivo
++ * X200s, Android 17 / API 37, diagnostics 2026-12-03):
++ *
++ * <pre>
++ * VM creation = Failed
++ * DETAILS=NoSuchMethodException: AvfBuilderCompat: no usable constructor for
++ *   android.system.virtualmachine.VirtualMachineCustomImageConfig$Builder
++ *   on this Android build. ... Declared constructors on device:
++ *   android.system.virtualmachine.VirtualMachineCustomImageConfig$Builder
++ *   constructors: &lt;none&gt;
++ * </pre>
++ *
++ * <p>The v1 helper ({@link AvfBuilderCompat}) proved the constructor is not
++ * merely renamed: {@code getDeclaredConstructors()} returns an <b>empty</b>
++ * array for the Builder on this build. That is ART's hidden-API filtering, not
++ * a missing class: the constructor exists in AOSP main (blob 1708caae,
++ * {@code VirtualMachineCustomImageConfig.java} still declares
++ * {@code public Builder() {}}), but the runtime refuses to expose it to this
++ * app. No amount of reflection on the Builder can conjure a constructor that
++ * the runtime filters out. So v2 stops asking the Builder to exist.
++ *
++ * <p>Two new routes, both derived from AOSP {@code main} (not guessed):
++ *
++ * <ol>
++ *   <li><b>Direct constructors (Route A).</b>
++ *       {@code VirtualMachineCustomImageConfig} has a <b>public</b> 18-argument
++ *       constructor (AOSP main, {@code VirtualMachineCustomImageConfig.java}
++ *       L273) that {@code Builder.build()} itself calls. Its sub-configs are
++ *       built the same way: {@code Disk} via the public static
++ *       {@code RWDisk}/{@code RODisk} factories (private {@code (boolean,
++ *       String)} constructor as fallback), {@code UsbConfig} via its public
++ *       {@code (boolean)} constructor, and {@code DisplayConfig},
++ *       {@code GpuConfig}, {@code AudioConfig} via their private constructors
++ *       ({@code (int,int,int,int,int)}, 9-arg, {@code (boolean,boolean)})
++ *       with {@code setAccessible(true)}. {@code VirtualMachineConfig} has a
++ *       private 19-argument constructor (AOSP main,
++ *       {@code VirtualMachineConfig.java} L478) that {@code Builder.build()}
++ *       itself calls; v2 replicates the Builder's validation (protectedVm
++ *       must be set; output capture / console input require debug level
++ *       FULL) before invoking it.
++ *   <li><b>PersistableBundle (Route B).</b>
++ *       {@code VirtualMachineConfig.fromPersistableBundle(PersistableBundle)}
++ *       is a private static method (AOSP main, {@code VirtualMachineConfig.java}
++ *       L638) that rebuilds a config from a bundle using the exact key names
++ *       and schema version (VERSION = 10) from that file, calling
++ *       {@code VirtualMachineCustomImageConfig.from(bundle)} (package-private
++ *       static) for the nested image config. Both {@code from()} methods
++ *       instantiate Builders <b>inside framework code</b>, where hidden-API
++ *       filtering does not apply to the framework's own calls — so the only
++ *       reflective call the app makes is the single
++ *       {@code getDeclaredMethod("fromPersistableBundle")} lookup. If that one
++ *       method is reachable, the entire config is built without any Builder
++ *       reflection from the app. The bundle keys below are copied verbatim
++ *       from AOSP main; see {@link #imageBundle} and {@link #vmBundle}.
++ * </ol>
++ *
++ * <p>Whether either route works on a given build is <b>empirical</b>: hidden-API
++ * filtering is per-member, so the direct 18-arg constructor may be reachable
++ * even though the Builder's constructor is not, and vice versa. v2 therefore
++ * tries Route A, then Route B, and records which one (if any) succeeded in
++ * {@link #lastRoute()}; the compatibility probe appends that to its DETAILS.
++ * If both fail, the thrown exception carries both failure chains, so the next
++ * diagnostics export says exactly which entry point was blocked.
++ *
++ * <p>{@link #probeEntryPoints()} reflects over every entry point v2 uses and
++ * reports OK / BLOCKED per entry; {@link AvfBuilderCompat#dumpAvfSurface()}
++ * appends its output to the surface dump. Run it on the phone and send the
++ * file back — it is the ground truth for v3.
++ *
++ * <p>What v2 does NOT do: it does not guess signatures, it does not use
++ * {@code Unsafe} or native code, and it does not change the Builder path —
++ * on Android 16 (and any build where the Builders are reachable) the original
++ * Builder code runs first, behaviour unchanged. The direct/bundle routes only
++ * run when the Builder path throws.
++ *
++ * <p>Known gaps (honest list, see README-V2.md): {@code SharedPath} entries
++ * are not supported (no call site in v2 uses them — the array is always
++ * empty); disk partitions are supported in the direct route via the public
++ * {@code Partition} constructor but the bundle route only writes partition
++ * arrays for disks that declare partitions (empty arrays otherwise — note
++ * AOSP's {@code CustomImageConfig.from()} dereferences the partition arrays
++ * without a null check, so empty arrays are mandatory, never absent);
++ * {@code setOsName()} on the image Builder has no counterpart in AOSP main
++ * (no such method exists there) and is recorded-and-ignored by the direct /
++ * bundle routes — the OS name lives on {@code VirtualMachineConfig} instead
++ * ({@code setOs}, default {@code "microdroid"}).
++ */
++final class AvfDirectConfig {
++    private static final String AVF = "android.system.virtualmachine.";
++    private static final String IMAGE = AVF + "VirtualMachineCustomImageConfig";
++    private static final String VM = AVF + "VirtualMachineConfig";
++
++    /** Schema version of the persisted config (AOSP main, VirtualMachineConfig L192). */
++    private static final int BUNDLE_VERSION = 10;
++    /** Default OS name (AOSP main, VirtualMachineConfig.Builder L1942, L1980). */
++    private static final String DEFAULT_OS = "microdroid";
++
++    private static volatile String sLastRoute = "none";
++
++    private AvfDirectConfig() {}
++
++    /** Which route built the most recent config: builder / direct / bundle / none / failed notes. */
++    static String lastRoute() {
++        return sLastRoute;
++    }
++
++    static void note(String route) {
++        sLastRoute = route;
++    }
++
++    // ------------------------------------------------------------------
++    // Specs: plain data holders. Call sites fill these from values they
++    // already have, then hand them to buildVmConfig(). No hidden types
++    // appear in any signature (framework objects travel as Object).
++    // ------------------------------------------------------------------
++
++    /** One disk for the image config. */
++    static final class DiskSpec {
++        final String path;
++        final boolean writable;
++        final List<PartitionSpec> partitions = new ArrayList<>();
++
++        DiskSpec(String path, boolean writable) {
++            this.path = path;
++            this.writable = writable;
++        }
++    }
++
++    /** One partition of a disk (public Partition ctor in AOSP main). */
++    static final class PartitionSpec {
++        final String name;
++        final String imagePath;
++        final boolean writable;
++        final String guid;
++
++        PartitionSpec(String name, String imagePath, boolean writable, String guid) {
++            this.name = name;
++            this.imagePath = imagePath;
++            this.writable = writable;
++            this.guid = guid;
++        }
++    }
++
++    /** Everything VirtualMachineCustomImageConfig.Builder would have held. */
++    static final class ImageSpec {
++        String name;
++        /** Recorded only: AOSP main has no os field on the image config. */
++        String osName;
++        String kernelPath;
++        String initrdPath;
++        String bootloaderPath;
++        final List<String> params = new ArrayList<>();
++        final List<DiskSpec> disks = new ArrayList<>();
++        Object displayConfig;
++        Object gpuConfig;
++        Object audioConfig;
++        Object usbConfig;
++        boolean touch;
++        boolean keyboard;
++        boolean mouse;
++        boolean switches;
++        boolean network;
++        boolean trackpad;
++        boolean autoMemoryBalloon;
++    }
++
++    /** Everything VirtualMachineConfig.Builder would have held. */
++    static final class VmSpec {
++        boolean protectedVmSet;
++        boolean protectedVm;
++        long memoryBytes;
++        int cpuTopology;
++        int debugLevel;
++        String consoleInputDevice;
++        long encryptedStorageBytes;
++        boolean vmOutputCaptured;
++        boolean vmConsoleInputSupported;
++        boolean connectVmConsole;
++        File vendorDiskImage;
++        String os = DEFAULT_OS;
++        final List<String> extraApks = new ArrayList<>();
++        boolean shouldBoostUclamp;
++        boolean shouldUseHugepages;
++        String payloadConfigPath;
++        String payloadBinaryName;
++        String apkPath;
++    }
++
++    // ------------------------------------------------------------------
++    // Entry point: try direct, then bundle. Call sites use this as the
++    // fallback when the Builder path throws.
++    // ------------------------------------------------------------------
++
++    /**
++     * Build a {@code VirtualMachineConfig} from specs without any Builder.
++     * Tries the direct-constructor route first, then the PersistableBundle
++     * route. Records the winning route in {@link #lastRoute()}. Throws an
++     * exception carrying both failure chains if neither route works.
++     */
++    static Object buildVmConfig(Context context, ImageSpec image, VmSpec vm) throws Exception {
++        Throwable directError = null;
++        try {
++            Object config = buildVmDirect(context, image, vm);
++            note("direct");
++            return config;
++        } catch (Throwable e) {
++            directError = e;
++        }
++        Throwable bundleError = null;
++        try {
++            Object config = buildVmFromBundle(context, image, vm);
++            note("bundle");
++            return config;
++        } catch (Throwable e) {
++            bundleError = e;
++        }
++        note("failed(direct+Bundle)");
++        throw new Exception("AvfDirectConfig: no usable route on this Android build. "
++                + "Direct: " + AvfBuilderCompat.describeError(directError)
++                + " | Bundle: " + AvfBuilderCompat.describeError(bundleError));
++    }
++
++    // ------------------------------------------------------------------
++    // Route A: direct constructors.
++    // ------------------------------------------------------------------
++
++    /** Build the image config via the public 18-arg constructor (AOSP main L273). */
++    static Object buildImageDirect(ImageSpec spec) throws Exception {
++        Class<?> imageClass = Class.forName(IMAGE);
++        Class<?> diskClass = Class.forName(IMAGE + "$Disk");
++        Class<?> sharedPathClass = Class.forName(IMAGE + "$SharedPath");
++        Class<?> displayClass = Class.forName(IMAGE + "$DisplayConfig");
++        Class<?> gpuClass = Class.forName(IMAGE + "$GpuConfig");
++        Class<?> audioClass = Class.forName(IMAGE + "$AudioConfig");
++        Class<?> usbClass = Class.forName(IMAGE + "$UsbConfig");
++        Object disks = Array.newInstance(diskClass, spec.disks.size());
++        for (int i = 0; i < spec.disks.size(); i++) {
++            Array.set(disks, i, newDisk(spec.disks.get(i)));
++        }
++        Object sharedPaths = Array.newInstance(sharedPathClass, 0);
++        String[] params = spec.params.toArray(new String[0]);
++        Constructor<?> ctor = publicOrDeclared(imageClass, new Class<?>[]{
++                String.class, String.class, String.class, String.class, String[].class,
++                disks.getClass(), sharedPaths.getClass(), displayClass,
++                boolean.class, boolean.class, boolean.class, boolean.class, boolean.class,
++                gpuClass, audioClass, boolean.class, boolean.class, usbClass});
++        return ctor.newInstance(spec.name, spec.kernelPath, spec.initrdPath, spec.bootloaderPath,
++                params, disks, sharedPaths, spec.displayConfig,
++                spec.touch, spec.keyboard, spec.mouse, spec.switches, spec.network,
++                spec.gpuConfig, spec.audioConfig, spec.trackpad, spec.autoMemoryBalloon,
++                spec.usbConfig);
++    }
++
++    /** Build the VM config via the private 19-arg constructor (AOSP main L478). */
++    static Object buildVmDirect(Context context, ImageSpec image, VmSpec vm) throws Exception {
++        checkVmValidation(vm);
++        Object imageConfig = buildImageDirect(image);
++        Class<?> vmClass = Class.forName(VM);
++        Constructor<?> ctor = declared(vmClass, new Class<?>[]{
++                String.class, String.class, List.class, String.class, String.class,
++                Class.forName(IMAGE), int.class, boolean.class, long.class, int.class,
++                String.class, long.class, boolean.class, boolean.class, boolean.class,
++                File.class, String.class, boolean.class, boolean.class});
++        String packageName = context.getPackageName();
++        String apkPath = vm.apkPath;
++        if (apkPath == null && packageName == null) {
++            throw new IllegalStateException("apkPath or packageName must be specified");
++        }
++        // Mirror Builder.build(): apkPath wins, else packageName is used.
++        String ctorPackageName = apkPath != null ? null : packageName;
++        return ctor.newInstance(ctorPackageName, apkPath,
++                new ArrayList<>(vm.extraApks), vm.payloadConfigPath, vm.payloadBinaryName,
++                imageConfig, vm.debugLevel, vm.protectedVm, vm.memoryBytes, vm.cpuTopology,
++                vm.consoleInputDevice, vm.encryptedStorageBytes, vm.vmOutputCaptured,
++                vm.vmConsoleInputSupported, vm.connectVmConsole, vm.vendorDiskImage,
++                vm.os == null ? DEFAULT_OS : vm.os, vm.shouldBoostUclamp, vm.shouldUseHugepages);
++    }
++
++    /** Replicates Builder.build() validation (AOSP main, VirtualMachineConfig L2103-2134). */
++    private static void checkVmValidation(VmSpec vm) {
++        if (!vm.protectedVmSet) {
++            throw new IllegalStateException("setProtectedVm must be called explicitly");
++        }
++        if (vm.vmOutputCaptured && vm.debugLevel != 1) {
++            throw new IllegalStateException("debug level must be FULL to capture output");
++        }
++        if (vm.vmConsoleInputSupported && vm.debugLevel != 1) {
++            throw new IllegalStateException("debug level must be FULL to use console input");
++        }
++        if (vm.connectVmConsole && vm.debugLevel != 1) {
++            throw new IllegalStateException("debug level must be FULL to connect to the console");
++        }
++    }
++
++    /** A disk: public RWDisk/RODisk factory first, private (boolean, String) ctor as fallback. */
++    static Object newDisk(DiskSpec spec) throws Exception {
++        Class<?> diskClass = Class.forName(IMAGE + "$Disk");
++        try {
++            Method factory = diskClass.getMethod(spec.writable ? "RWDisk" : "RODisk", String.class);
++            Object disk = factory.invoke(null, spec.path);
++            for (PartitionSpec p : spec.partitions) {
++                disk = addPartition(disk, p);
++            }
++            return disk;
++        } catch (NoSuchMethodException e) {
++            Constructor<?> ctor = declared(diskClass, new Class<?>[]{boolean.class, String.class});
++            Object disk = ctor.newInstance(spec.writable, spec.path);
++            for (PartitionSpec p : spec.partitions) {
++                disk = addPartition(disk, p);
++            }
++            return disk;
++        }
++    }
++
++    private static Object addPartition(Object disk, PartitionSpec spec) throws Exception {
++        Class<?> partitionClass = Class.forName(IMAGE + "$Partition");
++        Constructor<?> ctor = partitionClass.getConstructor(
++                String.class, String.class, boolean.class, String.class);
++        Object partition = ctor.newInstance(spec.name, spec.imagePath, spec.writable, spec.guid);
++        Method add = disk.getClass().getMethod("addPartition", partitionClass);
++        return add.invoke(disk, partition);
++    }
++
++    /** DisplayConfig via its private (int,int,int,int,int) ctor (AOSP main L1545). */
++    static Object newDisplay(int width, int height, int horizontalDpi, int verticalDpi,
++                             int refreshRate) throws Exception {
++        if (width == 0 || height == 0) {
++            throw new IllegalStateException("width and height must be specified");
++        }
++        Class<?> type = Class.forName(IMAGE + "$DisplayConfig");
++        Constructor<?> ctor = declared(type, new Class<?>[]{
++                int.class, int.class, int.class, int.class, int.class});
++        return ctor.newInstance(width, height, horizontalDpi, verticalDpi, refreshRate);
++    }
++
++    /** GpuConfig via its private 9-arg ctor (AOSP main L1831). */
++    static Object newGpu(String backend, String[] contextTypes, String pciAddress,
++                         String rendererFeatures, boolean egl, boolean gles, boolean glx,
++                         boolean surfaceless, boolean vulkan) throws Exception {
++        Class<?> type = Class.forName(IMAGE + "$GpuConfig");
++        Constructor<?> ctor = declared(type, new Class<?>[]{
++                String.class, String[].class, String.class, String.class,
++                boolean.class, boolean.class, boolean.class, boolean.class, boolean.class});
++        return ctor.newInstance(backend, contextTypes, pciAddress, rendererFeatures,
++                egl, gles, glx, surfaceless, vulkan);
++    }
++
++    /** AudioConfig via its private (boolean, boolean) ctor (AOSP main L1383). */
++    static Object newAudio(boolean useMicrophone, boolean useSpeaker) throws Exception {
++        Class<?> type = Class.forName(IMAGE + "$AudioConfig");
++        Constructor<?> ctor = declared(type, new Class<?>[]{boolean.class, boolean.class});
++        return ctor.newInstance(useMicrophone, useSpeaker);
++    }
++
++    /** UsbConfig via its public (boolean) ctor (AOSP main L1269). */
++    static Object newUsb(boolean useController) throws Exception {
++        Class<?> type = Class.forName(IMAGE + "$UsbConfig");
++        Constructor<?> ctor = type.getConstructor(boolean.class);
++        return ctor.newInstance(useController);
++    }
++
++    // ------------------------------------------------------------------
++    // Route B: PersistableBundle + fromPersistableBundle.
++    // Key names copied verbatim from AOSP main:
++    //   VirtualMachineConfig L194-233 (VERSION=10) and
++    //   VirtualMachineCustomImageConfig L61-103.
++    // ------------------------------------------------------------------
++
++    /** Build a VM config by asking the framework to rebuild it from a bundle. */
++    static Object buildVmFromBundle(Context context, ImageSpec image, VmSpec vm) throws Exception {
++        checkVmValidation(vm);
++        PersistableBundle bundle = vmBundle(context, image, vm);
++        Class<?> vmClass = Class.forName(VM);
++        Method from;
++        try {
++            from = vmClass.getDeclaredMethod("fromPersistableBundle", PersistableBundle.class);
++        } catch (NoSuchMethodException e) {
++            throw new NoSuchMethodException(
++                    "VirtualMachineConfig.fromPersistableBundle not found on this build: "
++                            + AvfBuilderCompat.describeError(e));
++        }
++        from.setAccessible(true);
++        Object config = from.invoke(null, bundle);
++        if (config == null) {
++            throw new IllegalStateException("fromPersistableBundle returned null");
++        }
++        return config;
++    }
++
++    /** VM-level bundle. Only non-default / non-null values are written, mirroring serialize(). */
++    static PersistableBundle vmBundle(Context context, ImageSpec image, VmSpec vm) {
++        PersistableBundle b = new PersistableBundle();
++        b.putInt("version", BUNDLE_VERSION);
++        String packageName = context.getPackageName();
++        if (packageName != null) b.putString("packageName", packageName);
++        if (vm.apkPath != null) b.putString("apkPath", vm.apkPath);
++        if (vm.payloadConfigPath != null) b.putString("payloadConfigPath", vm.payloadConfigPath);
++        if (vm.payloadBinaryName != null) b.putString("payloadBinaryPath", vm.payloadBinaryName);
++        b.putPersistableBundle("customImageConfig", imageBundle(image));
++        b.putInt("debugLevel", vm.debugLevel);
++        b.putBoolean("protectedVm", vm.protectedVm);
++        if (vm.memoryBytes > 0) b.putLong("memoryBytes", vm.memoryBytes);
++        b.putInt("cpuTopology", vm.cpuTopology);
++        if (vm.consoleInputDevice != null) b.putString("consoleInputDevice", vm.consoleInputDevice);
++        if (vm.encryptedStorageBytes > 0) b.putLong("encryptedStorageBytes", vm.encryptedStorageBytes);
++        b.putBoolean("vmOutputCaptured", vm.vmOutputCaptured);
++        b.putBoolean("vmConsoleInputSupported", vm.vmConsoleInputSupported);
++        b.putBoolean("connectVmConsole", vm.connectVmConsole);
++        if (vm.vendorDiskImage != null) {
++            b.putString("vendorDiskImagePath", vm.vendorDiskImage.getAbsolutePath());
++        }
++        b.putString("os", vm.os == null ? DEFAULT_OS : vm.os);
++        if (!vm.extraApks.isEmpty()) b.putStringArray("extraApks", vm.extraApks.toArray(new String[0]));
++        b.putBoolean("shouldBoostUclamp", vm.shouldBoostUclamp);
++        b.putBoolean("shouldUseHugepages", vm.shouldUseHugepages);
++        return b;
++    }
++
++    /** Image-level bundle. Partition arrays are ALWAYS written per disk (even empty):
++     *  AOSP's CustomImageConfig.from() dereferences them without a null check. */
++    static PersistableBundle imageBundle(ImageSpec image) {
++        PersistableBundle b = new PersistableBundle();
++        b.putString("name", image.name);
++        b.putString("kernel", image.kernelPath);
++        b.putString("initrd", image.initrdPath);
++        b.putString("bootloader", image.bootloaderPath);
++        if (!image.params.isEmpty()) b.putStringArray("params", image.params.toArray(new String[0]));
++        if (!image.disks.isEmpty()) {
++            boolean[] writables = new boolean[image.disks.size()];
++            String[] images = new String[image.disks.size()];
++            for (int i = 0; i < image.disks.size(); i++) {
++                DiskSpec disk = image.disks.get(i);
++                writables[i] = disk.writable;
++                images[i] = disk.path == null ? "" : disk.path;
++                List<PartitionSpec> parts = disk.partitions;
++                String[] labels = new String[parts.size()];
++                String[] partImages = new String[parts.size()];
++                boolean[] partWritables = new boolean[parts.size()];
++                String[] guids = new String[parts.size()];
++                for (int j = 0; j < parts.size(); j++) {
++                    labels[j] = parts.get(j).name;
++                    partImages[j] = parts.get(j).imagePath;
++                    partWritables[j] = parts.get(j).writable;
++                    guids[j] = parts.get(j).guid == null ? "" : parts.get(j).guid;
++                }
++                b.putStringArray("partition_labels_" + i, labels);
++                b.putStringArray("partition_images_" + i, partImages);
++                b.putBooleanArray("partition_writables_" + i, partWritables);
++                b.putStringArray("partition_guids_" + i, guids);
++            }
++            b.putBooleanArray("disk_writables", writables);
++            b.putStringArray("disk_images", images);
++        }
++        b.putPersistableBundle("display_config", displayBundle(image.displayConfig));
++        b.putBoolean("touch", image.touch);
++        b.putBoolean("keyboard", image.keyboard);
++        b.putBoolean("mouse", image.mouse);
++        b.putBoolean("switches", image.switches);
++        b.putBoolean("network", image.network);
++        b.putPersistableBundle("gpu", gpuBundle(image.gpuConfig));
++        b.putPersistableBundle("audio_config", audioBundle(image.audioConfig));
++        b.putBoolean("trackpad", image.trackpad);
++        b.putBoolean("auto_memory_balloon", image.autoMemoryBalloon);
++        b.putPersistableBundle("usb_config", usbBundle(image.usbConfig));
++        return b;
++    }
++
++    /**
++     * A sub-config object was built by the direct route, so its values live in
++     * the framework object. Read them back reflectively for the bundle route.
++     * If a getter is blocked on this build, the sub-bundle is omitted (null),
++     * which from() treats as "no such config" — better than failing the
++     * whole bundle route. Callers that need an exact sub-config should prefer
++     * the direct route, which does not round-trip through getters.
++     */
++    private static PersistableBundle displayBundle(Object display) {
++        if (display == null) return null;
++        try {
++            PersistableBundle b = new PersistableBundle();
++            b.putInt("width", (int) call(display, "getWidth"));
++            b.putInt("height", (int) call(display, "getHeight"));
++            b.putInt("horizontal_dpi", (int) call(display, "getHorizontalDpi"));
++            b.putInt("vertical_dpi", (int) call(display, "getVerticalDpi"));
++            b.putInt("refresh_rate", (int) call(display, "getRefreshRate"));
++            return b;
++        } catch (Exception e) {
++            return null;
++        }
++    }
++
++    private static PersistableBundle gpuBundle(Object gpu) {
++        if (gpu == null) return null;
++        try {
++            PersistableBundle b = new PersistableBundle();
++            b.putString("backend", (String) call(gpu, "getBackend"));
++            b.putStringArray("context_types", (String[]) call(gpu, "getContextTypes"));
++            b.putString("pci_address", (String) call(gpu, "getPciAddress"));
++            b.putString("renderer_features", (String) call(gpu, "getRendererFeatures"));
++            b.putBoolean("renderer_use_egl", (boolean) call(gpu, "getRendererUseEgl"));
++            b.putBoolean("renderer_use_gles", (boolean) call(gpu, "getRendererUseGles"));
++            b.putBoolean("renderer_use_glx", (boolean) call(gpu, "getRendererUseGlx"));
++            b.putBoolean("renderer_use_surfaceless", (boolean) call(gpu, "getRendererUseSurfaceless"));
++            b.putBoolean("renderer_use_vulkan", (boolean) call(gpu, "getRendererUseVulkan"));
++            return b;
++        } catch (Exception e) {
++            return null;
++        }
++    }
++
++    private static PersistableBundle audioBundle(Object audio) {
++        if (audio == null) return null;
++        try {
++            PersistableBundle b = new PersistableBundle();
++            b.putBoolean("use_microphone", (boolean) call(audio, "useMicrophone"));
++            b.putBoolean("use_speaker", (boolean) call(audio, "useSpeaker"));
++            return b;
++        } catch (Exception e) {
++            return null;
++        }
++    }
++
++    private static PersistableBundle usbBundle(Object usb) {
++        if (usb == null) return null;
++        try {
++            PersistableBundle b = new PersistableBundle();
++            b.putBoolean("use_controller", (boolean) call(usb, "getUsbController"));
++            return b;
++        } catch (Exception e) {
++            return null;
++        }
++    }
++
++    private static Object call(Object target, String method) throws Exception {
++        return target.getClass().getMethod(method).invoke(target);
++    }
++
++    // ------------------------------------------------------------------
++    // Reflection helpers.
++    // ------------------------------------------------------------------
++
++    /** Public constructor first (Android 16 path), declared + setAccessible second. */
++    private static Constructor<?> publicOrDeclared(Class<?> type, Class<?>[] params)
++            throws ReflectiveOperationException {
++        try {
++            return type.getConstructor(params);
++        } catch (NoSuchMethodException e) {
++            return declared(type, params);
++        }
++    }
++
++    /** Declared constructor with accessibility forced. */
++    private static Constructor<?> declared(Class<?> type, Class<?>[] params)
++            throws ReflectiveOperationException {
++        Constructor<?> ctor = type.getDeclaredConstructor(params);
++        ctor.setAccessible(true);
++        return ctor;
++    }
++
++    // ------------------------------------------------------------------
++    // Entry-point probe: which of v2's reflective entry points does THIS
++    // build actually expose? Appended to the surface dump. Never throws.
++    // ------------------------------------------------------------------
++
++    static String probeEntryPoints() {
++        StringBuilder out = new StringBuilder();
++        out.append("ENTRY POINTS (v2 direct/bundle routes):\n");
++        probeCtor(out, "CustomImageConfig 18-arg public ctor", IMAGE,
++                new Class<?>[]{String.class, String.class, String.class, String.class,
++                        String[].class, arrayClass(IMAGE + "$Disk"), arrayClass(IMAGE + "$SharedPath"),
++                        classOrNull(IMAGE + "$DisplayConfig"),
++                        boolean.class, boolean.class, boolean.class, boolean.class, boolean.class,
++                        classOrNull(IMAGE + "$GpuConfig"), classOrNull(IMAGE + "$AudioConfig"),
++                        boolean.class, boolean.class, classOrNull(IMAGE + "$UsbConfig")}, true);
++        probeCtor(out, "UsbConfig(boolean) public ctor", IMAGE + "$UsbConfig",
++                new Class<?>[]{boolean.class}, true);
++        probeCtor(out, "AudioConfig(boolean,boolean) private ctor", IMAGE + "$AudioConfig",
++                new Class<?>[]{boolean.class, boolean.class}, false);
++        probeCtor(out, "DisplayConfig(int,int,int,int,int) private ctor", IMAGE + "$DisplayConfig",
++                new Class<?>[]{int.class, int.class, int.class, int.class, int.class}, false);
++        probeCtor(out, "GpuConfig 9-arg private ctor", IMAGE + "$GpuConfig",
++                new Class<?>[]{String.class, String[].class, String.class, String.class,
++                        boolean.class, boolean.class, boolean.class, boolean.class, boolean.class}, false);
++        probeCtor(out, "Disk(boolean,String) private ctor", IMAGE + "$Disk",
++                new Class<?>[]{boolean.class, String.class}, false);
++        probeCtor(out, "VirtualMachineConfig 19-arg private ctor", VM,
++                new Class<?>[]{String.class, String.class, List.class, String.class, String.class,
++                        classOrNull(IMAGE), int.class, boolean.class, long.class, int.class,
++                        String.class, long.class, boolean.class, boolean.class, boolean.class,
++                        File.class, String.class, boolean.class, boolean.class}, false);
++        probeMethod(out, "Disk.RWDisk(String) public static", IMAGE + "$Disk",
++                "RWDisk", new Class<?>[]{String.class});
++        probeMethod(out, "Disk.RODisk(String) public static", IMAGE + "$Disk",
++                "RODisk", new Class<?>[]{String.class});
++        probeDeclaredMethod(out, "VirtualMachineConfig.fromPersistableBundle (private static)",
++                VM, "fromPersistableBundle", new Class<?>[]{PersistableBundle.class});
++        probeDeclaredMethod(out, "VirtualMachineCustomImageConfig.from (package static)",
++                IMAGE, "from", new Class<?>[]{PersistableBundle.class});
++        probeDeclaredMethod(out, "VirtualMachineConfig.toVsRawConfig (private, Windows path)",
++                VM, "toVsRawConfig", new Class<?>[0]);
++        probeMethod(out, "VirtualMachineManager.create(String, VirtualMachineConfig)",
++                AVF + "VirtualMachineManager", "create",
++                new Class<?>[]{String.class, classOrNull(VM)});
++        probeMethod(out, "VirtualMachineManager.getCapabilities()",
++                AVF + "VirtualMachineManager", "getCapabilities", new Class<?>[0]);
++        return out.toString();
++    }
++
++    private static Class<?> classOrNull(String name) {
++        try {
++            return Class.forName(name);
++        } catch (Exception | LinkageError e) {
++            return null;
++        }
++    }
++
++    private static Class<?> arrayClass(String componentName) {
++        Class<?> component = classOrNull(componentName);
++        if (component == null) return null;
++        return Array.newInstance(component, 0).getClass();
++    }
++
++    private static void probeCtor(StringBuilder out, String label, String className,
++                                  Class<?>[] params, boolean pub) {
++        try {
++            Class<?> type = Class.forName(className);
++            for (Class<?> p : params) {
++                if (p == null) {
++                    out.append("  ").append(label).append(": BLOCKED (parameter class missing)\n");
++                    return;
++                }
++            }
++            Constructor<?> ctor = pub ? type.getConstructor(params) : type.getDeclaredConstructor(params);
++            if (!pub) ctor.setAccessible(true);
++            out.append("  ").append(label).append(": OK\n");
++        } catch (Exception | LinkageError e) {
++            out.append("  ").append(label).append(": BLOCKED ")
++                    .append(AvfBuilderCompat.describeError(e)).append("\n");
++        }
++    }
++
++    private static void probeMethod(StringBuilder out, String label, String className,
++                                    String method, Class<?>[] params) {
++        try {
++            Class<?> type = Class.forName(className);
++            for (Class<?> p : params) {
++                if (p == null) {
++                    out.append("  ").append(label).append(": BLOCKED (parameter class missing)\n");
++                    return;
++                }
++            }
++            type.getMethod(method, params);
++            out.append("  ").append(label).append(": OK\n");
++        } catch (Exception | LinkageError e) {
++            out.append("  ").append(label).append(": BLOCKED ")
++                    .append(AvfBuilderCompat.describeError(e)).append("\n");
++        }
++    }
++
++    private static void probeDeclaredMethod(StringBuilder out, String label, String className,
++                                            String method, Class<?>[] params) {
++        try {
++            Class<?> type = Class.forName(className);
++            Method m = type.getDeclaredMethod(method, params);
++            m.setAccessible(true);
++            out.append("  ").append(label).append(": OK\n");
++        } catch (Exception | LinkageError e) {
++            out.append("  ").append(label).append(": BLOCKED ")
++                    .append(AvfBuilderCompat.describeError(e)).append("\n");
++        }
++    }
++}
 diff --git a/android-app/src/com/example/winavf/ConsoleLoopbackProbe.java b/android-app/src/com/example/winavf/ConsoleLoopbackProbe.java
-index 1188fe9..1b82f84 100644
+index 1188fe9..56b1fe0 100644
 --- a/android-app/src/com/example/winavf/ConsoleLoopbackProbe.java
 +++ b/android-app/src/com/example/winavf/ConsoleLoopbackProbe.java
-@@ -128,13 +128,15 @@ final class ConsoleLoopbackProbe {
+@@ -127,14 +127,59 @@ final class ConsoleLoopbackProbe {
+     }
  
      private Object buildConfig(File kernel) throws Exception {
++        Object config;
++        try {
++            config = buildConfigBuilder(kernel);
++            AvfDirectConfig.note("builder");
++        } catch (Exception builderError) {
++            // v2: Builder() has no usable constructor on this Android 17 build.
++            try {
++                config = buildConfigDirect(kernel);
++            } catch (Exception directError) {
++                throw new Exception("Builder: " + AvfBuilderCompat.describeError(builderError)
++                        + " | Direct/bundle: " + AvfBuilderCompat.describeError(directError));
++            }
++        }
++        if (!Boolean.TRUE.equals(invoke(config, "isVmConsoleInputSupported"))) {
++            throw new IllegalStateException("Console input was not persisted in loopback config");
++        }
++        return config;
++    }
++
++    /** v2 fallback: the same loopback config, built without any Builder. */
++    private Object buildConfigDirect(File kernel) throws Exception {
++        AvfDirectConfig.ImageSpec image = new AvfDirectConfig.ImageSpec();
++        image.name = VM;
++        image.osName = "winavf-console-binary-echo";
++        image.kernelPath = kernel.getAbsolutePath();
++        AvfDirectConfig.VmSpec vm = new AvfDirectConfig.VmSpec();
++        vm.protectedVmSet = true;
++        vm.protectedVm = false;
++        vm.debugLevel = 1;
++        try {
++            vm.cpuTopology = Class.forName(AVF + "VirtualMachineConfig")
++                    .getField("CPU_TOPOLOGY_ONE_CPU").getInt(null);
++        } catch (Exception ignored) {
++            vm.cpuTopology = 0;
++        }
++        vm.memoryBytes = 512L << 20;
++        vm.consoleInputDevice = "ttyS0";
++        vm.vmOutputCaptured = true;
++        vm.vmConsoleInputSupported = true;
++        return AvfDirectConfig.buildVmConfig(context, image, vm);
++    }
++
++    private Object buildConfigBuilder(File kernel) throws Exception {
          Class<?> imageType = Class.forName(AVF + "VirtualMachineCustomImageConfig");
 -        Object image = Class.forName(imageType.getName() + "$Builder").getConstructor().newInstance();
 +        Object image = AvfBuilderCompat.newBuilder(
@@ -328,11 +1198,92 @@ index 1188fe9..1b82f84 100644
          set(builder, "setProtectedVm", boolean.class, false);
          set(builder, "setDebugLevel", int.class, 1);
          set(builder, "setCpuTopology", int.class, configType.getField("CPU_TOPOLOGY_ONE_CPU").getInt(null));
+@@ -143,11 +188,7 @@ final class ConsoleLoopbackProbe {
+         set(builder, "setVmOutputCaptured", boolean.class, true);
+         set(builder, "setVmConsoleInputSupported", boolean.class, true);
+         set(builder, "setCustomImageConfig", imageType, invoke(image, "build"));
+-        Object config = invoke(builder, "build");
+-        if (!Boolean.TRUE.equals(invoke(config, "isVmConsoleInputSupported"))) {
+-            throw new IllegalStateException("Console input was not persisted in loopback config");
+-        }
+-        return config;
++        return invoke(builder, "build");
+     }
+ 
+     private static void set(Object owner, String method, Class<?> type, Object value) throws Exception {
+diff --git a/android-app/src/com/example/winavf/DiagnosticCommands.java b/android-app/src/com/example/winavf/DiagnosticCommands.java
+index 229a733..11cd3dd 100644
+--- a/android-app/src/com/example/winavf/DiagnosticCommands.java
++++ b/android-app/src/com/example/winavf/DiagnosticCommands.java
+@@ -141,6 +141,9 @@ final class DiagnosticCommands {
+       debugWorker(intent, "vsock_hello_probe", "WinAVF-vsock-hello", () -> launches.startWindows(DiagnosticVmLaunches.WindowsProbe.WINPE_HELLO));
+       debugWorker(intent, "rollback", "WinAVF-rollback", host::rollback);
+       debugWorker(intent, "audit", "WinAVF-audit", avf::auditCapabilities);
++      // v2: manual re-run of the Android 17 builder-surface dump (the
++      // compatibility probe now also runs it automatically on every check).
++      debugWorker(intent, "builder_surface_audit", "WinAVF-builder-surface-audit", avf::auditBuilderSurface);
+       if (debugAction(intent, "synthetic_frame")) this.emitSyntheticFrameForSurfaceAudit();
+       debugWorker(intent, "display_host_audit", "WinAVF-display-audit", avf::auditDisplayAccess);
+       debugWorker(intent, "console_input_api_probe", "WinAVF-console-input-api", avf::probeConsoleInput);
 diff --git a/android-app/src/com/example/winavf/DiagnosticVmConfig.java b/android-app/src/com/example/winavf/DiagnosticVmConfig.java
-index dcaaa62..998b3e4 100644
+index dcaaa62..8063bc2 100644
 --- a/android-app/src/com/example/winavf/DiagnosticVmConfig.java
 +++ b/android-app/src/com/example/winavf/DiagnosticVmConfig.java
-@@ -20,7 +20,8 @@ final class DiagnosticVmConfig {
+@@ -17,10 +17,62 @@ final class DiagnosticVmConfig {
+ 
+     static Object build(Context context, String name, File kernel, File disk, boolean keyboard,
+                         String kernelParameters) throws Exception {
++        try {
++            Object result = buildBuilder(context, name, kernel, disk, keyboard, kernelParameters);
++            AvfDirectConfig.note("builder");
++            return result;
++        } catch (Exception builderError) {
++            // v2: Builder() has no usable constructor on this Android 17 build.
++            try {
++                return buildDirect(context, name, kernel, disk, keyboard, kernelParameters);
++            } catch (Exception directError) {
++                throw new Exception("Builder: " + AvfBuilderCompat.describeError(builderError)
++                        + " | Direct/bundle: " + AvfBuilderCompat.describeError(directError));
++            }
++        }
++    }
++
++    /** v2 fallback: the same diagnostic config, built without any Builder. */
++    private static Object buildDirect(Context context, String name, File kernel, File disk,
++                                      boolean keyboard, String kernelParameters) throws Exception {
++        AvfDirectConfig.ImageSpec image = new AvfDirectConfig.ImageSpec();
++        image.name = name;
++        image.osName = "winavf";
++        image.kernelPath = kernel.getAbsolutePath();
++        if (kernelParameters != null && !kernelParameters.isEmpty()) {
++            image.params.add(kernelParameters);
++        }
++        image.network = false;
++        image.autoMemoryBalloon = true;
++        image.disks.add(new AvfDirectConfig.DiskSpec(disk.getAbsolutePath(), true));
++        image.displayConfig = AvfDirectConfig.newDisplay(1280, 800, 160, 160, 60);
++        image.keyboard = keyboard;
++        // Builder defaults (AOSP main GpuConfig.Builder): egl/gles/surfaceless on.
++        image.gpuConfig = AvfDirectConfig.newGpu(null, null, null, null, true, true, false, true, false);
++        AvfDirectConfig.VmSpec vm = new AvfDirectConfig.VmSpec();
++        vm.protectedVmSet = true;
++        vm.protectedVm = false;
++        vm.memoryBytes = 4L << 30;
++        try {
++            vm.cpuTopology = Class.forName(AVF + "VirtualMachineConfig")
++                    .getField("CPU_TOPOLOGY_ONE_CPU").getInt(null);
++        } catch (Exception ignored) {
++            vm.cpuTopology = 0;
++        }
++        vm.debugLevel = 1;
++        vm.consoleInputDevice = "ttyS0";
++        vm.vmOutputCaptured = true;
++        vm.vmConsoleInputSupported = true;
++        return AvfDirectConfig.buildVmConfig(context, image, vm);
++    }
++
++    private static Object buildBuilder(Context context, String name, File kernel, File disk, boolean keyboard,
++                        String kernelParameters) throws Exception {
          Class<?> imageType = Class.forName(AVF + "VirtualMachineCustomImageConfig");
          Object image = imageConfig(imageType, name, kernel, disk, keyboard, kernelParameters);
          Class<?> vmType = Class.forName(AVF + "VirtualMachineConfig");
@@ -342,7 +1293,7 @@ index dcaaa62..998b3e4 100644
          set(vm, "setProtectedVm", boolean.class, false);
          set(vm, "setMemoryBytes", long.class, 4L << 30);
          set(vm, "setCpuTopology", int.class, vmType.getField("CPU_TOPOLOGY_ONE_CPU").getInt(null));
-@@ -66,7 +67,8 @@ final class DiagnosticVmConfig {
+@@ -66,7 +118,8 @@ final class DiagnosticVmConfig {
      }
  
      private static Object newBuilder(String type) throws Exception {
@@ -353,10 +1304,83 @@ index dcaaa62..998b3e4 100644
  
      private static void set(Object builder, String property, Class<?> type, Object value) throws Exception {
 diff --git a/android-app/src/com/example/winavf/UbuntuVmConfig.java b/android-app/src/com/example/winavf/UbuntuVmConfig.java
-index c899b7f..212a514 100644
+index c899b7f..8bc877b 100644
 --- a/android-app/src/com/example/winavf/UbuntuVmConfig.java
 +++ b/android-app/src/com/example/winavf/UbuntuVmConfig.java
-@@ -114,7 +114,8 @@ final class UbuntuVmConfig {
+@@ -24,6 +24,72 @@ final class UbuntuVmConfig {
+ 
+     static Object build(Context context, SharedPreferences prefs, Intent intent, Media media, Options options)
+             throws Exception {
++        try {
++            Object result = buildBuilder(context, prefs, intent, media, options);
++            AvfDirectConfig.note("builder");
++            return result;
++        } catch (Exception builderError) {
++            // v2: Builder() has no usable constructor on this Android 17 build.
++            try {
++                return buildDirect(context, prefs, intent, media, options);
++            } catch (Exception directError) {
++                throw new Exception("Builder: " + AvfBuilderCompat.describeError(builderError)
++                        + " | Direct/bundle: " + AvfBuilderCompat.describeError(directError));
++            }
++        }
++    }
++
++    /** v2 fallback: the same Ubuntu config, built without any Builder. */
++    private static Object buildDirect(Context context, SharedPreferences prefs, Intent intent,
++                                      Media media, Options options) throws Exception {
++        AvfDirectConfig.ImageSpec image = new AvfDirectConfig.ImageSpec();
++        image.name = options.name();
++        image.osName = "ubuntu-24.04.5-stock";
++        image.kernelPath = media.kernel().getAbsolutePath();
++        image.network = prefs.getBoolean("linux_internet_enabled", true);
++        if (prefs.getBoolean("linux_audio_output_enabled", true)
++                && prefs.getBoolean("linux_audio_avf_native_experimental", false)) {
++            image.audioConfig = AvfDirectConfig.newAudio(false, true);
++        }
++        image.autoMemoryBalloon = false;
++        image.disks.add(new AvfDirectConfig.DiskSpec(media.writableDisk().getAbsolutePath(), true));
++        if (media.iso() != null) {
++            image.disks.add(new AvfDirectConfig.DiskSpec(media.iso().getAbsolutePath(), false));
++        }
++        if (media.extraDisk() != null) {
++            image.disks.add(new AvfDirectConfig.DiskSpec(media.extraDisk().getAbsolutePath(), false));
++        }
++        image.displayConfig = AvfDirectConfig.newDisplay(
++                options.width(), options.height(), 160, 160, options.refreshHz());
++        Gpu gpu = gpu(prefs, intent, options);
++        if (gpu == null) {
++            // Builder defaults (AOSP main GpuConfig.Builder): egl/gles/surfaceless on.
++            image.gpuConfig = AvfDirectConfig.newGpu(
++                    null, null, null, null, true, true, false, true, false);
++        } else {
++            image.gpuConfig = AvfDirectConfig.newGpu(
++                    gpu.backend(), gpu.contexts(), null, gpu.features(),
++                    true, true, false, true, gpu.vulkan());
++        }
++        AvfDirectConfig.VmSpec vm = new AvfDirectConfig.VmSpec();
++        vm.protectedVmSet = true;
++        vm.protectedVm = false;
++        vm.memoryBytes = options.memoryBytes();
++        try {
++            Class<?> configType = Class.forName(FRAMEWORK + "VirtualMachineConfig");
++            vm.cpuTopology = configType.getField(options.cpuTopology()).getInt(null);
++        } catch (Exception ignored) {
++            vm.cpuTopology = 0;
++        }
++        vm.debugLevel = 1;
++        vm.consoleInputDevice = "ttyS0";
++        vm.vmOutputCaptured = true;
++        vm.vmConsoleInputSupported = true;
++        return AvfDirectConfig.buildVmConfig(context, image, vm);
++    }
++
++    private static Object buildBuilder(Context context, SharedPreferences prefs, Intent intent, Media media, Options options)
++            throws Exception {
+         Class<?> imageType = Class.forName(FRAMEWORK + "VirtualMachineCustomImageConfig");
+         Object image = builder(imageType, "");
+         set(image, "setName", String.class, options.name());
+@@ -114,7 +180,8 @@ final class UbuntuVmConfig {
      private static Object vmConfig(Context context, Options options, Class<?> imageType, Object image)
              throws Exception {
          Class<?> configType = Class.forName(FRAMEWORK + "VirtualMachineConfig");
@@ -366,7 +1390,7 @@ index c899b7f..212a514 100644
          set(vm, "setProtectedVm", boolean.class, false);
          set(vm, "setMemoryBytes", long.class, options.memoryBytes());
          set(vm, "setCpuTopology", int.class, configType.getField(options.cpuTopology()).getInt(null));
-@@ -127,7 +128,8 @@ final class UbuntuVmConfig {
+@@ -127,7 +194,8 @@ final class UbuntuVmConfig {
      }
  
      private static Object builder(Class<?> owner, String type) throws Exception {
@@ -377,12 +1401,63 @@ index c899b7f..212a514 100644
  
      private static void attach(Object target, String method, Object value) throws Exception {
 diff --git a/android-app/src/com/example/winavf/WindowsAvfOwner.java b/android-app/src/com/example/winavf/WindowsAvfOwner.java
-index eafe77f..661f9da 100644
+index eafe77f..e303169 100644
 --- a/android-app/src/com/example/winavf/WindowsAvfOwner.java
 +++ b/android-app/src/com/example/winavf/WindowsAvfOwner.java
-@@ -29,7 +29,9 @@ final class WindowsAvfOwner {
+@@ -28,8 +28,60 @@ final class WindowsAvfOwner {
+ 
      static Object rawConfig(Context context, File wrapper, File disk, long memoryBytes,
                              boolean matchHostCpus, boolean readOnly) throws ReflectiveOperationException {
++        Object config;
++        try {
++            config = rawConfigBuilder(context, wrapper, disk, memoryBytes, matchHostCpus, readOnly);
++            AvfDirectConfig.note("builder");
++        } catch (Exception builderError) {
++            // v2: Builder() has no usable constructor on this Android 17 build.
++            try {
++                config = rawConfigDirect(context, wrapper, disk, memoryBytes, matchHostCpus, readOnly);
++            } catch (Exception directError) {
++                throw new ReflectiveOperationException("Builder: "
++                        + AvfBuilderCompat.describeError(builderError)
++                        + " | Direct/bundle: " + AvfBuilderCompat.describeError(directError));
++            }
++        }
++        Class<?> configType = Class.forName("android.system.virtualmachine.VirtualMachineConfig");
++        Method toRaw = configType.getDeclaredMethod("toVsRawConfig");
++        toRaw.setAccessible(true);
++        Object raw = toRaw.invoke(config);
++        Class<?> inputDevice = Class.forName("android.system.virtualizationservice.InputDevice");
++        raw.getClass().getField("inputDevices").set(raw, Array.newInstance(inputDevice, 0));
++        return raw;
++    }
++
++    /** v2 fallback: the same Windows raw config, built without any Builder. */
++    private static Object rawConfigDirect(Context context, File wrapper, File disk, long memoryBytes,
++                                          boolean matchHostCpus, boolean readOnly) throws Exception {
++        AvfDirectConfig.ImageSpec image = new AvfDirectConfig.ImageSpec();
++        image.name = "VmRun";
++        image.osName = "";
++        image.kernelPath = wrapper.getAbsolutePath();
++        image.network = false;
++        image.autoMemoryBalloon = true;
++        image.disks.add(new AvfDirectConfig.DiskSpec(disk.getAbsolutePath(), !readOnly));
++        AvfDirectConfig.VmSpec vm = new AvfDirectConfig.VmSpec();
++        vm.protectedVmSet = true;
++        vm.protectedVm = false;
++        vm.memoryBytes = memoryBytes;
++        try {
++            Class<?> configType = Class.forName("android.system.virtualmachine.VirtualMachineConfig");
++            vm.cpuTopology = configType.getField(
++                    matchHostCpus ? "CPU_TOPOLOGY_MATCH_HOST" : "CPU_TOPOLOGY_ONE_CPU").getInt(null);
++        } catch (Exception ignored) {
++            vm.cpuTopology = 0;
++        }
++        vm.consoleInputDevice = "ttyS0";
++        return AvfDirectConfig.buildVmConfig(context, image, vm);
++    }
++
++    private static Object rawConfigBuilder(Context context, File wrapper, File disk, long memoryBytes,
++                            boolean matchHostCpus, boolean readOnly) throws ReflectiveOperationException {
          Class<?> custom = Class.forName("android.system.virtualmachine.VirtualMachineCustomImageConfig");
 -        Object customBuilder = Class.forName(custom.getName() + "$Builder").getConstructor().newInstance();
 +        // Android 17 compat: see AvfBuilderCompat. Do not restore getConstructor().
@@ -391,7 +1466,7 @@ index eafe77f..661f9da 100644
          set(customBuilder, "setName", String.class, "VmRun");
          set(customBuilder, "setOsName", String.class, "");
          set(customBuilder, "setKernelPath", String.class, wrapper.getAbsolutePath());
-@@ -42,8 +44,8 @@ final class WindowsAvfOwner {
+@@ -42,8 +94,8 @@ final class WindowsAvfOwner {
          Object image = customBuilder.getClass().getMethod("build").invoke(customBuilder);
  
          Class<?> config = Class.forName("android.system.virtualmachine.VirtualMachineConfig");
@@ -402,6 +1477,20 @@ index eafe77f..661f9da 100644
          set(builder, "setProtectedVm", boolean.class, false);
          set(builder, "setMemoryBytes", long.class, memoryBytes);
          int topology = config.getField(matchHostCpus ? "CPU_TOPOLOGY_MATCH_HOST" : "CPU_TOPOLOGY_ONE_CPU")
+@@ -51,12 +103,7 @@ final class WindowsAvfOwner {
+         set(builder, "setCpuTopology", int.class, topology);
+         set(builder, "setConsoleInputDevice", String.class, "ttyS0");
+         set(builder, "setCustomImageConfig", custom, image);
+-        Method toRaw = config.getDeclaredMethod("toVsRawConfig");
+-        toRaw.setAccessible(true);
+-        Object raw = toRaw.invoke(builder.getClass().getMethod("build").invoke(builder));
+-        Class<?> inputDevice = Class.forName("android.system.virtualizationservice.InputDevice");
+-        raw.getClass().getField("inputDevices").set(raw, Array.newInstance(inputDevice, 0));
+-        return raw;
++        return builder.getClass().getMethod("build").invoke(builder);
+     }
+ 
+     WindowsAvfOwner(Object raw) throws ReflectiveOperationException {
 diff --git a/tools/windows-reassessment/android-owner/AvfOwnerBridge.java b/tools/windows-reassessment/android-owner/AvfOwnerBridge.java
 index 05e0990..d9ee561 100644
 --- a/tools/windows-reassessment/android-owner/AvfOwnerBridge.java
