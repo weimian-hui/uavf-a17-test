@@ -1575,7 +1575,7 @@ index dcaaa62..8063bc2 100644
 +        if (kernelParameters != null && !kernelParameters.isEmpty()) {
 +            image.params.add(kernelParameters);
 +        }
-+        image.network = false;
++        image.network = true;
 +        image.autoMemoryBalloon = true;
 +        image.disks.add(new AvfDirectConfig.DiskSpec(disk.getAbsolutePath(), true));
 +        image.displayConfig = AvfDirectConfig.newDisplay(1280, 800, 160, 160, 60);
@@ -1791,7 +1791,7 @@ index eafe77f..e303169 100644
 +        image.name = "VmRun";
 +        image.osName = "";
 +        image.kernelPath = wrapper.getAbsolutePath();
-+        image.network = false;
++        image.network = true;
 +        image.autoMemoryBalloon = true;
 +        image.disks.add(new AvfDirectConfig.DiskSpec(disk.getAbsolutePath(), !readOnly));
 +        AvfDirectConfig.VmSpec vm = new AvfDirectConfig.VmSpec();
