@@ -1,0 +1,48 @@
+# Publish test10 + BaseApk to the v1.2-a17-test10 Release.
+# Manual trigger only. Downloads the already-built test10 APK artifact
+# from run #12 and the stock 1.2 BaseApk, then uploads both to the
+# existing draft Release (tag v1.2-a17-test10).
+
+name: Publish test10 to Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  BASE_APK_URL: https://github.com/dt0-imsyu/U-AVF/releases/download/v1.2/U-AVF-1.2-release.apk
+  BASE_APK_SHA256: a2d177f49a91b8ba767445ebfc2de8d905c848dc657593b8c0894fe0cabe6c63
+  RELEASE_TAG: v1.2-a17-test10
+  TEST10_RUN_ID: 47518907805
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download test10 artifact from run #12
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh run download ${{ env.TEST10_RUN_ID }} --repo weimian-hui/uavf-a17-test --name U-AVF-1.2-a17-test10 --dir test10
+          ls -la test10/
+
+      - name: Zip test10 APK
+        run: |
+          cd test10
+          zip -j ../U-AVF-1.2-a17-test10.zip U-AVF-1.2-a17-test10-release.apk
+          cd ..
+          ls -la U-AVF-1.2-a17-test10.zip
+
+      - name: Download BaseApk and verify SHA256
+        run: |
+          curl -L --retry 3 --fail -o U-AVF-1.2-release.apk "$BASE_APK_URL"
+          echo "$BASE_APK_SHA256  U-AVF-1.2-release.apk" | sha256sum -c -
+
+      - name: Upload both files to the Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload ${{ env.RELEASE_TAG }} U-AVF-1.2-a17-test10.zip U-AVF-1.2-release.apk --repo weimian-hui/uavf-a17-test --clobber
+          gh release view ${{ env.RELEASE_TAG }} --repo weimian-hui/uavf-a17-test
