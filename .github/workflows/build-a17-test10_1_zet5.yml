@@ -1,0 +1,190 @@
+# Build U-AVF Android 17 test APK
+#
+# Manual trigger only. Builds dt0-imsyu/U-AVF @ 339ebed with the
+# Android 17 compatibility patch (android17-compat.patch, repo root),
+# using the stock 1.2 BaseApk as the platform-payload base.
+# Output: U-AVF-1.2-a17-test10-release.apk (signed with the fixed key
+# restored from SIGNING_KEYSTORE_B64 / SIGNING_KEYSTORE_PASSWORD secrets).
+
+name: Build U-AVF Android 17 test APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BASE_APK_URL: https://github.com/dt0-imsyu/U-AVF/releases/download/v1.2/U-AVF-1.2-release.apk
+  BASE_APK_SHA256: a2d177f49a91b8ba767445ebfc2de8d905c848dc657593b8c0894fe0cabe6c63
+  UAvf_REF: 339ebed20306e68ae95652844cff6d0cbf08c246
+  VERSION_NAME: 1.2-a17-test10
+  VERSION_CODE: 25
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      # 0a. Checkout THIS repo (workflow + patch) into the workspace root.
+      # GitHub does NOT check out code automatically — without this step
+      # android17-compat.patch would not exist on the runner at all.
+      - name: Checkout this repo (workflow + patch)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # 0b. Line endings: the patch is LF-only. The U-AVF checkout below
+      # must NOT convert .java files to CRLF, or `git apply` will fail.
+      # The patch file itself is normalised again in the "Apply patch" step.
+      - name: Disable CRLF conversion for later checkouts
+        shell: powershell
+        run: git config --global core.autocrlf false
+
+      # 1. U-AVF source at the exact commit the patch was verified against.
+      # U-AVF goes into the `uavf` sub-directory; this repo stays at root.
+      - name: Checkout U-AVF @ 339ebed
+        uses: actions/checkout@v4
+        with:
+          repository: dt0-imsyu/U-AVF
+          ref: ${{ env.UAvf_REF }}
+          path: uavf
+          fetch-depth: 1
+
+      # 2. Apply the patch. Normalise the patch file to LF first, in case
+      # the Windows checkout converted it to CRLF.
+      - name: Apply Android 17 patch
+        shell: powershell
+        run: |
+          $patchPath = "android17-compat.patch"
+          if (-not (Test-Path -LiteralPath $patchPath -PathType Leaf)) {
+            throw "Missing android17-compat.patch at repo root. Copy it from the patch bundle before pushing."
+          }
+          $text = [IO.File]::ReadAllText((Resolve-Path $patchPath).Path) -replace "`r`n", "`n"
+          [IO.File]::WriteAllText((Resolve-Path $patchPath).Path, $text, (New-Object System.Text.UTF8Encoding($false)))
+          Copy-Item -Path $patchPath -Destination uavf\android17-compat.patch
+          git -C uavf apply --whitespace=fix android17-compat.patch
+          if ($LASTEXITCODE -ne 0) { throw "git apply failed" }
+          git -C uavf status --short
+          git -C uavf diff --stat
+
+      # 3. Toolchain: Python 3.12 (assemble/generate scripts), JDK 17, Android SDK.
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v5
+        with:
+          java-version: "17"
+          distribution: "temurin"
+
+      # windows-latest already has Android SDK at C:\Android\android-sdk.
+      # setup-android@v3 fails here: its sdkmanager update exits 1.
+      # Use the preinstalled SDK directly. Do NOT hardcode the
+      # cmdline-tools version — auto-detect it, the runner may ship
+      # 16.0, 17.0 or "latest".
+      - name: Use preinstalled Android SDK
+        shell: powershell
+        run: |
+          $sdkRoot = "C:\Android\android-sdk"
+          Write-Host "Listing $sdkRoot\cmdline-tools:"
+          Get-ChildItem "$sdkRoot\cmdline-tools" -ErrorAction Stop | Select-Object Name | Out-Host
+          $sdkmanager = Get-ChildItem "$sdkRoot\cmdline-tools\*\bin\sdkmanager.bat" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $sdkmanager) { throw "No sdkmanager.bat found under $sdkRoot\cmdline-tools" }
+          Write-Host "Found sdkmanager at $sdkmanager"
+          $toolsDir = Split-Path (Split-Path $sdkmanager -Parent) -Parent
+          "ANDROID_HOME=$sdkRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "ANDROID_SDK_ROOT=$sdkRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "ANDROID_CMDLINE_TOOLS=$toolsDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$toolsDir\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "$sdkRoot\platform-tools" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          Write-Host "Using preinstalled SDK at $sdkRoot, tools at $toolsDir"
+
+      - name: Install Android platform 36 + build-tools 36.0.0
+        shell: powershell
+        run: |
+          $sdkRoot = $env:ANDROID_HOME
+          if (-not $sdkRoot) { $sdkRoot = "C:\Android\android-sdk" }
+          $toolsDir = $env:ANDROID_CMDLINE_TOOLS
+          if (-not $toolsDir) {
+            $found = Get-ChildItem "$sdkRoot\cmdline-tools\*\bin\sdkmanager.bat" -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $found) { throw "No sdkmanager.bat found under $sdkRoot\cmdline-tools" }
+            $toolsDir = Split-Path (Split-Path $found -Parent) -Parent
+          }
+          $sdkmanager = "$toolsDir\bin\sdkmanager.bat"
+          Write-Host "Using sdkmanager at $sdkmanager"
+          # Accept licenses non-interactively
+          @("y","y","y","y","y") | & $sdkmanager --licenses | Out-Null
+          & $sdkmanager "platforms;android-36" "build-tools;36.0.0"
+          if ($LASTEXITCODE -ne 0) { throw "sdkmanager failed" }
+          Get-ChildItem "$env:ANDROID_HOME\platforms\android-36\android.jar" -ErrorAction Stop | Out-Null
+          Get-ChildItem "$env:ANDROID_HOME\build-tools\36.0.0\aapt2.exe" -ErrorAction Stop | Out-Null
+          Get-ChildItem "$env:ANDROID_HOME\build-tools\36.0.0\apksigner.bat" -ErrorAction Stop | Out-Null
+          Write-Host "ANDROID_HOME=$env:ANDROID_HOME"
+          Write-Host "JAVA_HOME=$env:JAVA_HOME"
+          & "$env:JAVA_HOME\bin\javac.exe" -version
+
+      # 4. BaseApk: 892 MB, stock U-AVF 1.2 release. Verify SHA256 before use.
+      - name: Download BaseApk (1.2, 892 MB) and verify SHA256
+        shell: powershell
+        run: |
+          curl.exe -L --retry 3 --fail -o BaseApk.apk "$env:BASE_APK_URL"
+          if ($LASTEXITCODE -ne 0) { throw "BaseApk download failed" }
+          $hash = (Get-FileHash -Algorithm SHA256 BaseApk.apk).Hash.ToLower()
+          if ($hash -ne $env:BASE_APK_SHA256) { throw "BaseApk SHA256 mismatch: got $hash" }
+          Write-Host "BaseApk SHA256 OK"
+
+      # 4a. Restore the fixed release signing key from repo Secrets so
+      # build-release.ps1 signs with a stable key instead of generating a
+      # fresh one on every run. This is the LAST build that needs an
+      # uninstall/reinstall on the phone: once this signature is in place,
+      # all later builds install as normal updates.
+      - name: Restore fixed release signing key
+        shell: pwsh
+        env:
+          SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+          SIGNING_KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+        run: |
+          if (-not $env:SIGNING_KEYSTORE_B64) { throw "SIGNING_KEYSTORE_B64 secret is missing or empty" }
+          if (-not $env:SIGNING_KEYSTORE_PASSWORD) { throw "SIGNING_KEYSTORE_PASSWORD secret is missing or empty" }
+          $keyDir = Join-Path $env:USERPROFILE '.android\uavf-release'
+          New-Item -ItemType Directory -Force -Path $keyDir | Out-Null
+          [IO.File]::WriteAllBytes((Join-Path $keyDir 'uavf-release.jks'), [Convert]::FromBase64String($env:SIGNING_KEYSTORE_B64))
+          $protected = ConvertFrom-SecureString (ConvertTo-SecureString $env:SIGNING_KEYSTORE_PASSWORD -AsPlainText -Force)
+          [IO.File]::WriteAllText((Join-Path $keyDir 'store-password.dpapi'), $protected)
+          Write-Host "Restored fixed signing key at $keyDir"
+
+      # 5. Build. OutputDir must NOT exist beforehand — build-release.ps1
+      # throws "Fresh output directory required" if it does. No Windows-ISO
+      # libraries are passed (all optional); the Ubuntu path is what is tested.
+      # Signing: the step above restored the fixed key into
+      # ~/.android/uavf-release/, so build-release.ps1 uses it (its
+      # auto-generate branch is skipped) and the signature is stable across
+      # runs — future builds install as updates without uninstalling.
+      # build-release.ps1 still calls [RandomNumberGenerator]::GetBytes(36)
+      # in that (now unused) auto-generate branch — a static method that only
+      # exists in PowerShell 7 / .NET Core — so keep this step on pwsh.
+      - name: Build release APK
+        shell: pwsh
+        run: |
+          .\uavf\android-app\build-release.ps1 `
+            -BaseApk "$PWD\BaseApk.apk" `
+            -OutputDir "$PWD\out" `
+            -VersionName "$env:VERSION_NAME" `
+            -VersionCode $env:VERSION_CODE `
+            -JdkDir "$env:JAVA_HOME" `
+            -SdkDir "$env:ANDROID_HOME"
+
+      - name: List build output
+        shell: powershell
+        run: Get-ChildItem out\ -Recurse | Select-Object FullName, Length
+
+      # 6. Publish the test APK for 7 days.
+      - name: Upload test APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: U-AVF-1.2-a17-test10
+          path: out/U-AVF-1.2-a17-test10-release.apk
+          retention-days: 7
+          if-no-files-found: error
