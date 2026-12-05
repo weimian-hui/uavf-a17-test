@@ -1,0 +1,3350 @@
+diff --git a/android-app/AndroidManifest.xml b/android-app/AndroidManifest.xml
+index 3d53b51..d71278e 100644
+--- a/android-app/AndroidManifest.xml
++++ b/android-app/AndroidManifest.xml
+@@ -19,7 +19,7 @@
+     <!-- Development build only: permits adb run-as to preload the one disposable
+          Linux image directly into app-private storage, avoiding a second 9 GiB
+          external staging copy.  Remove this before any production release. -->
+-    <application android:debuggable="true" android:icon="@drawable/ic_uavf_brand" android:label="U-AVF" android:theme="@android:style/Theme.Material.NoActionBar">
++    <application android:name=".UavfApplication" android:debuggable="true" android:icon="@drawable/ic_uavf_brand" android:label="U-AVF" android:theme="@android:style/Theme.Material.NoActionBar">
+         <service android:name=".MavkDisplayService" android:exported="false"
+             android:process=":mavk" android:stopWithTask="false" />
+         <service android:name=".VmRuntimeService" android:exported="false"
+diff --git a/android-app/compile-java.ps1 b/android-app/compile-java.ps1
+index db9db33..675bd32 100644
+--- a/android-app/compile-java.ps1
++++ b/android-app/compile-java.ps1
+@@ -36,6 +36,33 @@ try {
+     Remove-Item -LiteralPath $emptyClasspath.FullName
+ }
+ 
+-$classpath = $AndroidJar + [IO.Path]::PathSeparator + $ClassesDir
+-& $Javac '-encoding' 'UTF-8' '-source' '17' '-target' '17' '-classpath' $classpath '-d' $ClassesDir @app @GeneratedSources
+-if ($LASTEXITCODE -ne 0) { throw 'U-AVF Android compilation failed' }
++# v3: compile-only stubs for hidden platform classes (see stub-src/README.md).
++# The vendored HiddenApiBypass library references dalvik.system.VMRuntime,
++# which is not in android.jar. The stub is compiled into a throwaway directory
++# that is added to the app javac -classpath ONLY; it is never copied into
++# $ClassesDir and therefore never reaches classes.dex or the APK. At runtime
++# the real boot-classpath VMRuntime is used. sun.misc.Unsafe needs no stub:
++# the real JDK class is on javac's default classpath for -source 17.
++# If stub-src is absent (partial patch), the build proceeds exactly as before.
++$stubDir = $null
++$appClasspath = $AndroidJar + [IO.Path]::PathSeparator + $ClassesDir
++$stubRoot = Join-Path $PSScriptRoot 'stub-src'
++if (Test-Path -LiteralPath $stubRoot) {
++    $stubSources = @(Get-ChildItem -LiteralPath $stubRoot -Recurse -Filter '*.java' -File |
++        ForEach-Object { $_.FullName })
++    if ($stubSources.Count -gt 0) {
++        $stubDir = New-Item -ItemType Directory -Path "$ClassesDir.stub-classes"
++        & $Javac '-encoding' 'UTF-8' '-source' '17' '-target' '17' '-classpath' $AndroidJar `
++            '-d' $stubDir.FullName @stubSources
++        if ($LASTEXITCODE -ne 0) { throw 'U-AVF stub compilation failed' }
++        $appClasspath = $AndroidJar + [IO.Path]::PathSeparator + $stubDir.FullName `
++            + [IO.Path]::PathSeparator + $ClassesDir
++    }
++}
++
++try {
++    & $Javac '-encoding' 'UTF-8' '-source' '17' '-target' '17' '-classpath' $appClasspath '-d' $ClassesDir @app @GeneratedSources
++    if ($LASTEXITCODE -ne 0) { throw 'U-AVF Android compilation failed' }
++} finally {
++    if ($stubDir) { Remove-Item -LiteralPath $stubDir.FullName -Recurse -Force }
++}
+diff --git a/android-app/src/com/example/winavf/AvfBuilderCompat.java b/android-app/src/com/example/winavf/AvfBuilderCompat.java
+new file mode 100644
+index 0000000..9f094e1
+--- /dev/null
++++ b/android-app/src/com/example/winavf/AvfBuilderCompat.java
+@@ -0,0 +1,285 @@
++// SPDX-License-Identifier: LicenseRef-UAVF-1.0
++package com.example.winavf;
++
++import android.content.Context;
++
++import java.lang.reflect.Constructor;
++import java.lang.reflect.Method;
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * Android 17 (API 37) compatibility for AVF reflection.
++ *
++ * <p>What is known (evidence, not guesswork):
++ *
++ * <ul>
++ *   <li>U-AVF 1.2 and the villager1314 test14 fork both fail on a vivo X200s
++ *       (V2458A, Android 17 / API 37) with
++ *       {@code NoSuchMethodException:
++ *       android.system.virtualmachine.VirtualMachineCustomImageConfig$Builder.<init> []}.
++ *       The failure happens at the first {@code getConstructor()} call for the
++ *       no-arg {@code Builder()} constructor; permissions and AVF availability
++ *       all pass first.
++ *   <li>AOSP {@code main} (blob 1708caae, file
++ *       {@code libs/framework-virtualization/src/android/system/virtualmachine/
++ *       VirtualMachineCustomImageConfig.java}) still declares
++ *       {@code public Builder() {}} for {@code VirtualMachineCustomImageConfig$Builder}
++ *       (and likewise for its {@code DisplayConfig}/{@code GpuConfig}/{@code UsbConfig}
++ *       builders). So the constructor was <b>not</b> removed from AOSP main.
++ *   <li>That leaves two live hypotheses for the vivo Android 17 build, and this class
++ *       is written to survive either one without knowing which is true:
++ *       (H1) the OEM build ships a different snapshot in which the no-arg constructor
++ *       is absent or has a different signature; (H2) Android 17 tightened hidden-API
++ *       enforcement for the {@code @hide} / {@code @SystemApi} class
++ *       {@code android.system.virtualmachine.*}, so the public-only lookup
++ *       {@code Class.getConstructor()} no longer sees the constructor even though it
++ *       exists in the runtime class, while {@code getDeclaredConstructor()} plus
++ *       {@code setAccessible(true)} may still reach it.
++ * </ul>
++ *
++ * <p>Because the true Android 17 signature is not observable from this VM, this class
++ * never hard-codes a guessed signature. It tries, in order: the public no-arg
++ * constructor (Android 16 path, behaviour unchanged), the declared no-arg
++ * constructor with accessibility forced, and then every declared constructor whose
++ * parameters can be satisfied from the arguments the caller actually has
++ * (zero-arg, or a single {@link Context} argument). If every attempt fails it throws
++ * a {@link NoSuchMethodException} whose message embeds the full list of declared
++ * constructors found on the device, so the next diagnostics export from the phone
++ * reveals the real Android 17 signature instead of just "no such method".
++ *
++ * <p>v3: before any lookup, {@link AvfHiddenApiExemption#ensureExempted()}
++ * tries to lift the filtering for the whole process (vendored LSPosed
++ * HiddenApiBypass v6.2), and a failed plain lookup falls back to that
++ * library's Unsafe-based constructor getter. See that class for the honest
++ * limits: on Android 17 the library is unconfirmed, and if vivo actually
++ * removed the members instead of filtering them, nothing here can help.
++ *
++ * <p>Callers must keep using this helper for every AVF builder: the no-arg builders
++ * ({@code VirtualMachineCustomImageConfig$Builder}, {@code DisplayConfig$Builder},
++ * {@code GpuConfig$Builder}, {@code AudioConfig$Builder}) and the
++ * {@code VirtualMachineConfig$Builder(Context)} builder. Do not go back to a bare
++ * {@code getConstructor()} call.
++ */
++final class AvfBuilderCompat {
++    private static final String AVF = "android.system.virtualmachine.";
++
++    private static final String[] SURFACE_TYPES = {
++            "VirtualMachineManager",
++            "VirtualMachine",
++            "VirtualMachineConfig",
++            "VirtualMachineConfig$Builder",
++            "VirtualMachineCustomImageConfig",
++            "VirtualMachineCustomImageConfig$Builder",
++            "VirtualMachineCustomImageConfig$Disk",
++            "VirtualMachineCustomImageConfig$DisplayConfig",
++            "VirtualMachineCustomImageConfig$DisplayConfig$Builder",
++            "VirtualMachineCustomImageConfig$GpuConfig",
++            "VirtualMachineCustomImageConfig$GpuConfig$Builder",
++            "VirtualMachineCustomImageConfig$AudioConfig",
++            "VirtualMachineCustomImageConfig$AudioConfig$Builder",
++            "VirtualMachineCustomImageConfig$UsbConfig",
++            "VirtualMachineCustomImageConfig$UsbConfig$Builder",
++            "VirtualMachineDescriptor",
++            "VirtualMachineCallback",
++    };
++
++    private AvfBuilderCompat() {}
++
++    /** Create a no-arg AVF builder (CustomImage / Display / GPU / Audio). */
++    static Object newBuilder(Class<?> builderClass) throws ReflectiveOperationException {
++        return newBuilder(builderClass, null);
++    }
++
++    /**
++     * Create an AVF builder, trying a {@link Context} constructor as well.
++     * Used for {@code VirtualMachineConfig$Builder(Context)} and as a fallback for
++     * any builder that gained a context parameter on Android 17.
++     */
++    static Object newBuilder(Class<?> builderClass, Context context) throws ReflectiveOperationException {
++        // v3: lift hidden-API filtering for this process before touching any
++        // AVF member. Best effort, never throws; if it failed, the attempts
++        // below still run and record the failure in their own messages.
++        AvfHiddenApiExemption.ensureExempted();
++        List<String> attempts = new ArrayList<>();
++        // 1. Android 16 path: public no-arg constructor.
++        try {
++            return builderClass.getConstructor().newInstance();
++        } catch (NoSuchMethodException e) {
++            attempts.add("getConstructor() -> " + e.getMessage());
++        }
++        // 2. Same signature, but no longer public (hidden-API / visibility change).
++        try {
++            Constructor<?> declared = builderClass.getDeclaredConstructor();
++            declared.setAccessible(true);
++            return declared.newInstance();
++        } catch (NoSuchMethodException e) {
++            attempts.add("getDeclaredConstructor() -> " + e.getMessage());
++        } catch (Exception e) {
++            attempts.add("getDeclaredConstructor().newInstance() -> " + describeError(e));
++        }
++        // 3. Context constructor, if the caller has a Context.
++        if (context != null) {
++            try {
++                return builderClass.getConstructor(Context.class).newInstance(context);
++            } catch (NoSuchMethodException e) {
++                attempts.add("getConstructor(Context) -> " + e.getMessage());
++            }
++            try {
++                Constructor<?> declared = builderClass.getDeclaredConstructor(Context.class);
++                declared.setAccessible(true);
++                return declared.newInstance(context);
++            } catch (NoSuchMethodException e) {
++                attempts.add("getDeclaredConstructor(Context) -> " + e.getMessage());
++            } catch (Exception e) {
++                attempts.add("getDeclaredConstructor(Context).newInstance() -> " + describeError(e));
++            }
++        }
++        // 3.5 (v3): if plain reflection still sees nothing, ask the vendored
++        // HiddenApiBypass library for the constructor through its Unsafe-based
++        // method-table scan, which bypasses hidden-API filtering without
++        // depending on the exemption having worked. Only reached on builds
++        // where steps 1-3 all failed, so Android 16 behaviour is untouched.
++        // Catch Throwable, not just Exception: a failed HiddenApiBypass
++        // static initialisation surfaces as ExceptionInInitializerError /
++        // NoClassDefFoundError (both Errors), and must be recorded, not crash
++        // the probe.
++        try {
++            Constructor<?> bypassed =
++                    org.lsposed.hiddenapibypass.HiddenApiBypass.getDeclaredConstructor(builderClass);
++            bypassed.setAccessible(true);
++            return bypassed.newInstance();
++        } catch (NoSuchMethodException e) {
++            attempts.add("HiddenApiBypass.getDeclaredConstructor() -> " + e.getMessage());
++        } catch (Throwable e) {
++            attempts.add("HiddenApiBypass.getDeclaredConstructor().newInstance() -> " + describeError(e));
++        }
++        if (context != null) {
++            try {
++                Constructor<?> bypassed = org.lsposed.hiddenapibypass.HiddenApiBypass
++                        .getDeclaredConstructor(builderClass, Context.class);
++                bypassed.setAccessible(true);
++                return bypassed.newInstance(context);
++            } catch (NoSuchMethodException e) {
++                attempts.add("HiddenApiBypass.getDeclaredConstructor(Context) -> " + e.getMessage());
++            } catch (Throwable e) {
++                attempts.add("HiddenApiBypass.getDeclaredConstructor(Context).newInstance() -> "
++                        + describeError(e));
++            }
++        }
++        // 4. Last resort: enumerate every declared constructor and try each one whose
++        // parameters we can satisfy (zero args, or a single Context / String / null).
++        // This is deliberately signature-agnostic: it discovers the real Android 17
++        // constructor at runtime instead of assuming one.
++        for (Constructor<?> candidate : builderClass.getDeclaredConstructors()) {
++            Class<?>[] params = candidate.getParameterTypes();
++            Object[] args = null;
++            if (params.length == 0) {
++                args = new Object[0];
++            } else if (params.length == 1 && context != null
++                    && params[0].isAssignableFrom(Context.class)) {
++                args = new Object[] {context};
++            } else if (params.length == 1 && params[0] == String.class) {
++                // A Builder(String) variant, if one exists, is most plausibly a name.
++                // Try null first; a builder that requires a name will fail fast here
++                // and the failure is recorded below rather than crashing silently.
++                args = new Object[] {null};
++            } else {
++                continue;
++            }
++            try {
++                candidate.setAccessible(true);
++                return candidate.newInstance(args);
++            } catch (Exception e) {
++                attempts.add(candidate.toString() + " -> " + describeError(e));
++            }
++        }
++        throw new NoSuchMethodException(
++                "AvfBuilderCompat: no usable constructor for " + builderClass.getName()
++                        + " on this Android build. Attempts: " + attempts
++                        + " Declared constructors on device: " + describeConstructors(builderClass));
++    }
++
++    /** Shortcut for {@code VirtualMachineCustomImageConfig$Builder}. */
++    static Object newCustomImageBuilder() throws ReflectiveOperationException {
++        return newBuilder(Class.forName(AVF + "VirtualMachineCustomImageConfig$Builder"));
++    }
++
++    /** Shortcut for {@code VirtualMachineConfig$Builder(Context)}. */
++    static Object newVmConfigBuilder(Context context) throws ReflectiveOperationException {
++        return newBuilder(
++                Class.forName(AVF + "VirtualMachineConfig$Builder"), context);
++    }
++
++    /** One-line-per-constructor listing for one class, for diagnostics. */
++    static String describeConstructors(Class<?> type) {
++        StringBuilder out = new StringBuilder();
++        out.append(type.getName()).append(" constructors:");
++        Constructor<?>[] ctors = type.getDeclaredConstructors();
++        if (ctors.length == 0) {
++            out.append(" <none>");
++        }
++        for (Constructor<?> c : ctors) {
++            out.append("\n  ").append(c.toString());
++        }
++        return out.toString();
++    }
++
++    /** Constructors + methods for one class, for diagnostics. */
++    static String describe(Class<?> type) {
++        StringBuilder out = new StringBuilder();
++        out.append(describeConstructors(type));
++        out.append("\n").append(type.getName()).append(" methods:");
++        for (Method m : type.getDeclaredMethods()) {
++            out.append("\n  ").append(m.toString());
++        }
++        return out.toString();
++    }
++
++    /**
++     * Full AVF surface dump for the device this code runs on. Write this to a file
++     * (see {@link AvfDebugDiagnostics}) and read it back: it is the ground truth for
++     * what Android 17 on that phone actually exposes, and it is what the next patch
++     * iteration must be written against. Never trust a guessed signature over this.
++     */
++    static String dumpAvfSurface() {
++        // v3: exemption first, so the dump below shows the members as the app
++        // sees them AFTER the exemption attempt -- if constructors appear here
++        // that were <none> in test2, the exemption worked.
++        String exemption = AvfHiddenApiExemption.ensureExempted();
++        StringBuilder out = new StringBuilder();
++        out.append("AvfBuilderCompat AVF surface dump\n");
++        out.append(exemption).append("\n");
++        out.append("sdk=").append(android.os.Build.VERSION.SDK_INT);
++        out.append(" fingerprint=").append(android.os.Build.FINGERPRINT).append("\n");
++        for (String name : SURFACE_TYPES) {
++            String full = AVF + name;
++            try {
++                Class<?> type = Class.forName(full);
++                out.append("CLASS ").append(full).append(" AVAILABLE\n");
++                out.append(describe(type)).append("\n");
++            } catch (Exception | LinkageError e) {
++                out.append("CLASS ").append(full).append(" UNAVAILABLE ")
++                        .append(describeError(e)).append("\n");
++            }
++        }
++        // v2: which of the direct/bundle entry points does THIS build expose?
++        // This is the section v3 must be written against.
++        try {
++            out.append(AvfDirectConfig.probeEntryPoints());
++        } catch (Exception | LinkageError e) {
++            out.append("ENTRY POINTS: probe failed ").append(describeError(e)).append("\n");
++        }
++        return out.toString();
++    }
++
++    /** Unwrap InvocationTargetException chains for a readable one-line cause. */
++    static String describeError(Throwable error) {
++        Throwable root = error;
++        while (root.getCause() != null
++                && (root instanceof java.lang.reflect.InvocationTargetException)) {
++            root = root.getCause();
++        }
++        return root.getClass().getSimpleName() + ": " + String.valueOf(root.getMessage());
++    }
++}
+diff --git a/android-app/src/com/example/winavf/AvfCompatibilityProbe.java b/android-app/src/com/example/winavf/AvfCompatibilityProbe.java
+index edc7c83..477d75b 100644
+--- a/android-app/src/com/example/winavf/AvfCompatibilityProbe.java
++++ b/android-app/src/com/example/winavf/AvfCompatibilityProbe.java
+@@ -65,6 +65,9 @@ final class AvfCompatibilityProbe {
+         boolean created = false, booted = false, memory = false, storage = false, vsock = false;
+         long bytes = 0;
+         String details = "All required AVF checks passed.";
++        // v2: surface audit result, filled in once AVF is known present. It is
++        // appended to DETAILS at the single return below, success or failure.
++        String surfaceAudit = "not-run";
+         CompatibilityStatus status = CompatibilityStatus.INSUFFICIENT_DATA;
+         try {
+             Class<?> managerType = Class.forName("android.system.virtualmachine.VirtualMachineManager");
+@@ -84,6 +87,11 @@ final class AvfCompatibilityProbe {
+                     throw new IOException("A compatibility VM is already running.");
+                 invoke(manager, "delete", String.class, VM_NAME);
+             }
++            // v2: dump the real AVF surface of THIS build to
++            // avf-builder-surface-api37.txt before trying to create a VM.
++            // Best effort and never fatal: the file is the ground truth for
++            // the next patch iteration, whatever happens below.
++            surfaceAudit = AvfDebugDiagnostics.auditBuilderSurfaceFile(context);
+             directory = Files.createTempDirectory(context.getCacheDir().toPath(), "avf-compat-").toFile();
+             File wrapper = new File(directory, "wrapper.Image");
+             File boot = new File(directory, "boot.img");
+@@ -178,6 +186,12 @@ final class AvfCompatibilityProbe {
+                 }
+             }
+         }
++        // v2: which route built the config (builder / direct / bundle) and
++        // where the surface dump went, so the exported diagnostics file
++        // answers both questions without a second run.
++        // v3: plus whether the hidden-API exemption attempt succeeded.
++        details += " ROUTE=" + AvfDirectConfig.lastRoute() + " SURFACE_AUDIT=" + surfaceAudit
++                + " " + AvfHiddenApiExemption.status();
+         return new Result(status, created, booted, memory, storage, vsock, bytes, details);
+     }
+ 
+@@ -186,8 +200,47 @@ final class AvfCompatibilityProbe {
+     }
+ 
+     private Object configuration(File wrapper, File boot) throws Exception {
++        try {
++            return configurationBuilder(wrapper, boot);
++        } catch (Exception builderError) {
++            // v2: the Builder has no usable constructor on this Android 17
++            // build (v1 diagnostics: declared constructors <none>). Build the
++            // same config without any Builder — direct constructors first,
++            // then the PersistableBundle route (see AvfDirectConfig).
++            AvfDirectConfig.ImageSpec image = new AvfDirectConfig.ImageSpec();
++            image.name = VM_NAME;
++            image.osName = VM_NAME;
++            image.kernelPath = wrapper.getAbsolutePath();
++            image.autoMemoryBalloon = false;
++            image.disks.add(new AvfDirectConfig.DiskSpec(boot.getPath(), true));
++            AvfDirectConfig.VmSpec vm = new AvfDirectConfig.VmSpec();
++            vm.protectedVmSet = true;
++            vm.protectedVm = false;
++            vm.memoryBytes = REQUESTED_MEMORY;
++            try {
++                vm.cpuTopology = Class.forName("android.system.virtualmachine.VirtualMachineConfig")
++                        .getField("CPU_TOPOLOGY_ONE_CPU").getInt(null);
++            } catch (Exception ignored) {
++                vm.cpuTopology = 0; // CPU_TOPOLOGY_ONE_CPU in AOSP main
++            }
++            vm.debugLevel = 1;
++            vm.vmOutputCaptured = true;
++            vm.consoleInputDevice = "ttyS0";
++            try {
++                return AvfDirectConfig.buildVmConfig(context, image, vm);
++            } catch (Exception directError) {
++                throw new Exception("Builder: " + AvfBuilderCompat.describeError(builderError)
++                        + " | Direct/bundle: " + AvfBuilderCompat.describeError(directError));
++            }
++        }
++    }
++
++    private Object configurationBuilder(File wrapper, File boot) throws Exception {
+         Class<?> image = Class.forName("android.system.virtualmachine.VirtualMachineCustomImageConfig");
+-        Object custom = Class.forName(image.getName() + "$Builder").getConstructor().newInstance();
++        // Android 17 (API 37): the no-arg Builder() constructor is not visible via
++        // getConstructor() on at least the vivo OriginOS 7 build (NoSuchMethodException).
++        // AvfBuilderCompat tries the public, declared and enumerated constructors.
++        Object custom = AvfBuilderCompat.newBuilder(Class.forName(image.getName() + "$Builder"));
+         invoke(custom, "setName", String.class, VM_NAME);
+         invoke(custom, "setOsName", String.class, VM_NAME);
+         invoke(custom, "setKernelPath", String.class, wrapper.getAbsolutePath());
+@@ -196,7 +249,8 @@ final class AvfCompatibilityProbe {
+         invoke(custom, "addDisk", disk, disk.getMethod("RWDisk", String.class).invoke(null, boot.getPath()));
+ 
+         Class<?> config = Class.forName("android.system.virtualmachine.VirtualMachineConfig");
+-        Object builder = Class.forName(config.getName() + "$Builder").getConstructor(Context.class).newInstance(context);
++        Object builder = AvfBuilderCompat.newBuilder(
++                Class.forName(config.getName() + "$Builder"), context);
+         invoke(builder, "setProtectedVm", boolean.class, false);
+         invoke(builder, "setMemoryBytes", long.class, REQUESTED_MEMORY);
+         invoke(builder, "setCpuTopology", int.class, config.getField("CPU_TOPOLOGY_ONE_CPU").getInt(null));
+@@ -204,7 +258,9 @@ final class AvfCompatibilityProbe {
+         invoke(builder, "setVmOutputCaptured", boolean.class, true);
+         invoke(builder, "setConsoleInputDevice", String.class, "ttyS0");
+         invoke(builder, "setCustomImageConfig", image, invoke(custom, "build"));
+-        return invoke(builder, "build");
++        Object result = invoke(builder, "build");
++        AvfDirectConfig.note("builder");
++        return result;
+     }
+ 
+     private void copyAsset(String name, File file, long size, String hash) throws Exception {
+diff --git a/android-app/src/com/example/winavf/AvfDebugDiagnostics.java b/android-app/src/com/example/winavf/AvfDebugDiagnostics.java
+index 4e9b023..5a0a90f 100644
+--- a/android-app/src/com/example/winavf/AvfDebugDiagnostics.java
++++ b/android-app/src/com/example/winavf/AvfDebugDiagnostics.java
+@@ -80,6 +80,35 @@ final class AvfDebugDiagnostics {
+         }
+     }
+ 
++    /**
++     * Android 17 surface probe. Unlike {@link #auditCapabilities()} this does not
++     * create a VM: it only reflects over the AVF classes and writes every declared
++     * constructor and method to {@code avf-builder-surface-api37.txt} in the app's
++     * external files directory. Run this on the Android 17 phone and send the file
++     * back — it is the ground truth for what that build actually exposes, and the
++     * next patch must be written against it. If a builder constructor is missing
++     * here, no reflection trick in {@link AvfBuilderCompat} can conjure it.
++     */
++    void auditBuilderSurface() {
++        show.accept(auditBuilderSurfaceFile(context));
++    }
++
++    /**
++     * v2: static form of {@link #auditBuilderSurface()} so the compatibility
++     * probe can run it without an {@link AvfDebugDiagnostics} instance. Never
++     * throws: returns a one-line note ("... saved to <path>" or
++     * "... failed: <reason>") for the diagnostics DETAILS line.
++     */
++    static String auditBuilderSurfaceFile(Context context) {
++        File report = new File(context.getExternalFilesDir(null), "avf-builder-surface-api37.txt");
++        try (var log = new PrintWriter(new FileOutputStream(report, false))) {
++            log.println(AvfBuilderCompat.dumpAvfSurface());
++            return "AVF builder surface saved to " + report.getAbsolutePath();
++        } catch (Exception error) {
++            return "AVF builder surface audit failed: " + IoUtil.rootMessage(error);
++        }
++    }
++
+     void auditDisplayAccess() {
+         File report = report("native-avf-display-access-audit.txt");
+         try (var log = new PrintWriter(new FileOutputStream(report, false))) {
+@@ -155,18 +184,46 @@ final class AvfDebugDiagnostics {
+         if (!payload.isDirectory() && !payload.mkdirs()) throw new IOException("Cannot create payload directory");
+         String asset = "u-boot-wrapper-v24.Image";
+         File kernel = media.copyAsset(asset, new File(payload, asset), -1);
++        try {
++            return consoleConfigBuilder(kernel);
++        } catch (Exception builderError) {
++            // v2: Builder() has no usable constructor on this Android 17 build.
++            AvfDirectConfig.ImageSpec image = new AvfDirectConfig.ImageSpec();
++            image.name = CONSOLE_VM;
++            image.osName = "winavf-console-input-probe";
++            image.kernelPath = kernel.getAbsolutePath();
++            AvfDirectConfig.VmSpec vm = new AvfDirectConfig.VmSpec();
++            vm.protectedVmSet = true;
++            vm.protectedVm = false;
++            vm.debugLevel = 1;
++            vm.consoleInputDevice = "ttyS0";
++            vm.vmConsoleInputSupported = true;
++            try {
++                return AvfDirectConfig.buildVmConfig(context, image, vm);
++            } catch (Exception directError) {
++                throw new Exception("Builder: " + AvfBuilderCompat.describeError(builderError)
++                        + " | Direct/bundle: " + AvfBuilderCompat.describeError(directError));
++            }
++        }
++    }
++
++    private Object consoleConfigBuilder(File kernel) throws Exception {
+         Class<?> imageType = Class.forName(AVF + "VirtualMachineCustomImageConfig");
+-        Object image = Class.forName(imageType.getName() + "$Builder").getConstructor().newInstance();
++        Object image = AvfBuilderCompat.newBuilder(
++                Class.forName(imageType.getName() + "$Builder"));
+         set(image, "setName", String.class, CONSOLE_VM);
+         set(image, "setOsName", String.class, "winavf-console-input-probe");
+         set(image, "setKernelPath", String.class, kernel.getAbsolutePath());
+-        Object vm = Class.forName(AVF + "VirtualMachineConfig$Builder").getConstructor(Context.class).newInstance(context);
++        Object vm = AvfBuilderCompat.newBuilder(
++                Class.forName(AVF + "VirtualMachineConfig$Builder"), context);
+         set(vm, "setProtectedVm", boolean.class, false);
+         set(vm, "setDebugLevel", int.class, 1);
+         set(vm, "setConsoleInputDevice", String.class, "ttyS0");
+         set(vm, "setVmConsoleInputSupported", boolean.class, true);
+         set(vm, "setCustomImageConfig", imageType, image.getClass().getMethod("build").invoke(image));
+-        return vm.getClass().getMethod("build").invoke(vm);
++        Object config = vm.getClass().getMethod("build").invoke(vm);
++        AvfDirectConfig.note("builder");
++        return config;
+     }
+ 
+     private static void set(Object object, String method, Class<?> type, Object value) throws Exception {
+diff --git a/android-app/src/com/example/winavf/AvfDirectConfig.java b/android-app/src/com/example/winavf/AvfDirectConfig.java
+new file mode 100644
+index 0000000..df4f964
+--- /dev/null
++++ b/android-app/src/com/example/winavf/AvfDirectConfig.java
+@@ -0,0 +1,782 @@
++// SPDX-License-Identifier: LicenseRef-UAVF-1.0
++package com.example.winavf;
++
++import android.content.Context;
++import android.os.PersistableBundle;
++
++import java.io.File;
++import java.lang.reflect.Array;
++import java.lang.reflect.Constructor;
++import java.lang.reflect.Method;
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * Android 17 (API 37) compatibility, v2: build AVF configs WITHOUT the
++ * {@code Builder()} constructors.
++ *
++ * <p>Why v2 exists (evidence from the v1 test build 1.2-a17-test1/16 on a vivo
++ * X200s, Android 17 / API 37, diagnostics 2026-12-03):
++ *
++ * <pre>
++ * VM creation = Failed
++ * DETAILS=NoSuchMethodException: AvfBuilderCompat: no usable constructor for
++ *   android.system.virtualmachine.VirtualMachineCustomImageConfig$Builder
++ *   on this Android build. ... Declared constructors on device:
++ *   android.system.virtualmachine.VirtualMachineCustomImageConfig$Builder
++ *   constructors: &lt;none&gt;
++ * </pre>
++ *
++ * <p>The v1 helper ({@link AvfBuilderCompat}) proved the constructor is not
++ * merely renamed: {@code getDeclaredConstructors()} returns an <b>empty</b>
++ * array for the Builder on this build. That is ART's hidden-API filtering, not
++ * a missing class: the constructor exists in AOSP main (blob 1708caae,
++ * {@code VirtualMachineCustomImageConfig.java} still declares
++ * {@code public Builder() {}}), but the runtime refuses to expose it to this
++ * app. No amount of reflection on the Builder can conjure a constructor that
++ * the runtime filters out. So v2 stops asking the Builder to exist.
++ *
++ * <p>Two new routes, both derived from AOSP {@code main} (not guessed):
++ *
++ * <ol>
++ *   <li><b>Direct constructors (Route A).</b>
++ *       {@code VirtualMachineCustomImageConfig} has a <b>public</b> 18-argument
++ *       constructor (AOSP main, {@code VirtualMachineCustomImageConfig.java}
++ *       L273) that {@code Builder.build()} itself calls. Its sub-configs are
++ *       built the same way: {@code Disk} via the public static
++ *       {@code RWDisk}/{@code RODisk} factories (private {@code (boolean,
++ *       String)} constructor as fallback), {@code UsbConfig} via its public
++ *       {@code (boolean)} constructor, and {@code DisplayConfig},
++ *       {@code GpuConfig}, {@code AudioConfig} via their private constructors
++ *       ({@code (int,int,int,int,int)}, 9-arg, {@code (boolean,boolean)})
++ *       with {@code setAccessible(true)}. {@code VirtualMachineConfig} has a
++ *       private 19-argument constructor (AOSP main,
++ *       {@code VirtualMachineConfig.java} L478) that {@code Builder.build()}
++ *       itself calls; v2 replicates the Builder's validation (protectedVm
++ *       must be set; output capture / console input require debug level
++ *       FULL) before invoking it.
++ *   <li><b>PersistableBundle (Route B).</b>
++ *       {@code VirtualMachineConfig.fromPersistableBundle(PersistableBundle)}
++ *       is a private static method (AOSP main, {@code VirtualMachineConfig.java}
++ *       L638) that rebuilds a config from a bundle using the exact key names
++ *       and schema version (VERSION = 10) from that file, calling
++ *       {@code VirtualMachineCustomImageConfig.from(bundle)} (package-private
++ *       static) for the nested image config. Both {@code from()} methods
++ *       instantiate Builders <b>inside framework code</b>, where hidden-API
++ *       filtering does not apply to the framework's own calls — so the only
++ *       reflective call the app makes is the single
++ *       {@code getDeclaredMethod("fromPersistableBundle")} lookup. If that one
++ *       method is reachable, the entire config is built without any Builder
++ *       reflection from the app. The bundle keys below are copied verbatim
++ *       from AOSP main; see {@link #imageBundle} and {@link #vmBundle}.
++ * </ol>
++ *
++ * <p>Whether either route works on a given build is <b>empirical</b>: hidden-API
++ * filtering is per-member, so the direct 18-arg constructor may be reachable
++ * even though the Builder's constructor is not, and vice versa. v2 therefore
++ * tries Route A, then Route B, and records which one (if any) succeeded in
++ * {@link #lastRoute()}; the compatibility probe appends that to its DETAILS.
++ * If both fail, the thrown exception carries both failure chains, so the next
++ * diagnostics export says exactly which entry point was blocked.
++ *
++ * <p>{@link #probeEntryPoints()} reflects over every entry point v2 uses and
++ * reports OK / BLOCKED per entry; {@link AvfBuilderCompat#dumpAvfSurface()}
++ * appends its output to the surface dump. Run it on the phone and send the
++ * file back — it is the ground truth for v3.
++ *
++ * <p>v3: before any lookup, {@link AvfHiddenApiExemption#ensureExempted()}
++ * tries to lift the filtering for the whole process (vendored LSPosed
++ * HiddenApiBypass v6.2), and the private-constructor helper below falls back
++ * to that library's Unsafe-based getter when plain reflection cannot see a
++ * constructor. {@link #probeEntryPoints()} gains a v3 section that re-scans
++ * the decisive members through the library after the exemption attempt --
++ * that section is what tells v4 whether the members exist at all. See
++ * AvfHiddenApiExemption for the honest limits (Android 17 support
++ * unconfirmed; if vivo removed the members, nothing can bring them back).
++ *
++ * <p>What v2 does NOT do: it does not guess signatures, it does not use
++ * {@code Unsafe} or native code, and it does not change the Builder path —
++ * on Android 16 (and any build where the Builders are reachable) the original
++ * Builder code runs first, behaviour unchanged. The direct/bundle routes only
++ * run when the Builder path throws.
++ *
++ * <p>Known gaps (honest list, see README-V2.md): {@code SharedPath} entries
++ * are not supported (no call site in v2 uses them — the array is always
++ * empty); disk partitions are supported in the direct route via the public
++ * {@code Partition} constructor but the bundle route only writes partition
++ * arrays for disks that declare partitions (empty arrays otherwise — note
++ * AOSP's {@code CustomImageConfig.from()} dereferences the partition arrays
++ * without a null check, so empty arrays are mandatory, never absent);
++ * {@code setOsName()} on the image Builder has no counterpart in AOSP main
++ * (no such method exists there) and is recorded-and-ignored by the direct /
++ * bundle routes — the OS name lives on {@code VirtualMachineConfig} instead
++ * ({@code setOs}, default {@code "microdroid"}).
++ */
++final class AvfDirectConfig {
++    private static final String AVF = "android.system.virtualmachine.";
++    private static final String IMAGE = AVF + "VirtualMachineCustomImageConfig";
++    private static final String VM = AVF + "VirtualMachineConfig";
++
++    /** Schema version of the persisted config (AOSP main, VirtualMachineConfig L192). */
++    private static final int BUNDLE_VERSION = 10;
++    /** Default OS name (AOSP main, VirtualMachineConfig.Builder L1942, L1980). */
++    private static final String DEFAULT_OS = "microdroid";
++
++    private static volatile String sLastRoute = "none";
++
++    private AvfDirectConfig() {}
++
++    /** Which route built the most recent config: builder / direct / bundle / none / failed notes. */
++    static String lastRoute() {
++        return sLastRoute;
++    }
++
++    static void note(String route) {
++        sLastRoute = route;
++    }
++
++    // ------------------------------------------------------------------
++    // Specs: plain data holders. Call sites fill these from values they
++    // already have, then hand them to buildVmConfig(). No hidden types
++    // appear in any signature (framework objects travel as Object).
++    // ------------------------------------------------------------------
++
++    /** One disk for the image config. */
++    static final class DiskSpec {
++        final String path;
++        final boolean writable;
++        final List<PartitionSpec> partitions = new ArrayList<>();
++
++        DiskSpec(String path, boolean writable) {
++            this.path = path;
++            this.writable = writable;
++        }
++    }
++
++    /** One partition of a disk (public Partition ctor in AOSP main). */
++    static final class PartitionSpec {
++        final String name;
++        final String imagePath;
++        final boolean writable;
++        final String guid;
++
++        PartitionSpec(String name, String imagePath, boolean writable, String guid) {
++            this.name = name;
++            this.imagePath = imagePath;
++            this.writable = writable;
++            this.guid = guid;
++        }
++    }
++
++    /** Everything VirtualMachineCustomImageConfig.Builder would have held. */
++    static final class ImageSpec {
++        String name;
++        /** Recorded only: AOSP main has no os field on the image config. */
++        String osName;
++        String kernelPath;
++        String initrdPath;
++        String bootloaderPath;
++        final List<String> params = new ArrayList<>();
++        final List<DiskSpec> disks = new ArrayList<>();
++        Object displayConfig;
++        Object gpuConfig;
++        Object audioConfig;
++        Object usbConfig;
++        boolean touch;
++        boolean keyboard;
++        boolean mouse;
++        boolean switches;
++        boolean network;
++        boolean trackpad;
++        boolean autoMemoryBalloon;
++    }
++
++    /** Everything VirtualMachineConfig.Builder would have held. */
++    static final class VmSpec {
++        boolean protectedVmSet;
++        boolean protectedVm;
++        long memoryBytes;
++        int cpuTopology;
++        int debugLevel;
++        String consoleInputDevice;
++        long encryptedStorageBytes;
++        boolean vmOutputCaptured;
++        boolean vmConsoleInputSupported;
++        boolean connectVmConsole;
++        File vendorDiskImage;
++        String os = DEFAULT_OS;
++        final List<String> extraApks = new ArrayList<>();
++        boolean shouldBoostUclamp;
++        boolean shouldUseHugepages;
++        String payloadConfigPath;
++        String payloadBinaryName;
++        String apkPath;
++    }
++
++    // ------------------------------------------------------------------
++    // Entry point: try direct, then bundle. Call sites use this as the
++    // fallback when the Builder path throws.
++    // ------------------------------------------------------------------
++
++    /**
++     * Build a {@code VirtualMachineConfig} from specs without any Builder.
++     * Tries the direct-constructor route first, then the PersistableBundle
++     * route. Records the winning route in {@link #lastRoute()}. Throws an
++     * exception carrying both failure chains if neither route works.
++     */
++    static Object buildVmConfig(Context context, ImageSpec image, VmSpec vm) throws Exception {
++        // v3: exemption first (see AvfHiddenApiExemption); never throws.
++        AvfHiddenApiExemption.ensureExempted();
++        Throwable directError = null;
++        try {
++            Object config = buildVmDirect(context, image, vm);
++            note("direct");
++            return config;
++        } catch (Throwable e) {
++            directError = e;
++        }
++        Throwable bundleError = null;
++        try {
++            Object config = buildVmFromBundle(context, image, vm);
++            note("bundle");
++            return config;
++        } catch (Throwable e) {
++            bundleError = e;
++        }
++        note("failed(direct+Bundle)");
++        throw new Exception("AvfDirectConfig: no usable route on this Android build. "
++                + "Direct: " + AvfBuilderCompat.describeError(directError)
++                + " | Bundle: " + AvfBuilderCompat.describeError(bundleError));
++    }
++
++    // ------------------------------------------------------------------
++    // Route A: direct constructors.
++    // ------------------------------------------------------------------
++
++    /** Build the image config via the public 18-arg constructor (AOSP main L273). */
++    static Object buildImageDirect(ImageSpec spec) throws Exception {
++        Class<?> imageClass = Class.forName(IMAGE);
++        Class<?> diskClass = Class.forName(IMAGE + "$Disk");
++        Class<?> sharedPathClass = Class.forName(IMAGE + "$SharedPath");
++        Class<?> displayClass = Class.forName(IMAGE + "$DisplayConfig");
++        Class<?> gpuClass = Class.forName(IMAGE + "$GpuConfig");
++        Class<?> audioClass = Class.forName(IMAGE + "$AudioConfig");
++        Class<?> usbClass = Class.forName(IMAGE + "$UsbConfig");
++        Object disks = Array.newInstance(diskClass, spec.disks.size());
++        for (int i = 0; i < spec.disks.size(); i++) {
++            Array.set(disks, i, newDisk(spec.disks.get(i)));
++        }
++        Object sharedPaths = Array.newInstance(sharedPathClass, 0);
++        String[] params = spec.params.toArray(new String[0]);
++        Constructor<?> ctor = publicOrDeclared(imageClass, new Class<?>[]{
++                String.class, String.class, String.class, String.class, String[].class,
++                disks.getClass(), sharedPaths.getClass(), displayClass,
++                boolean.class, boolean.class, boolean.class, boolean.class, boolean.class,
++                gpuClass, audioClass, boolean.class, boolean.class, usbClass});
++        return ctor.newInstance(spec.name, spec.kernelPath, spec.initrdPath, spec.bootloaderPath,
++                params, disks, sharedPaths, spec.displayConfig,
++                spec.touch, spec.keyboard, spec.mouse, spec.switches, spec.network,
++                spec.gpuConfig, spec.audioConfig, spec.trackpad, spec.autoMemoryBalloon,
++                spec.usbConfig);
++    }
++
++    /** Build the VM config via the private 19-arg constructor (AOSP main L478). */
++    static Object buildVmDirect(Context context, ImageSpec image, VmSpec vm) throws Exception {
++        checkVmValidation(vm);
++        Object imageConfig = buildImageDirect(image);
++        Class<?> vmClass = Class.forName(VM);
++        Constructor<?> ctor = declared(vmClass, new Class<?>[]{
++                String.class, String.class, List.class, String.class, String.class,
++                Class.forName(IMAGE), int.class, boolean.class, long.class, int.class,
++                String.class, long.class, boolean.class, boolean.class, boolean.class,
++                File.class, String.class, boolean.class, boolean.class});
++        String packageName = context.getPackageName();
++        String apkPath = vm.apkPath;
++        if (apkPath == null && packageName == null) {
++            throw new IllegalStateException("apkPath or packageName must be specified");
++        }
++        // Mirror Builder.build(): apkPath wins, else packageName is used.
++        String ctorPackageName = apkPath != null ? null : packageName;
++        return ctor.newInstance(ctorPackageName, apkPath,
++                new ArrayList<>(vm.extraApks), vm.payloadConfigPath, vm.payloadBinaryName,
++                imageConfig, vm.debugLevel, vm.protectedVm, vm.memoryBytes, vm.cpuTopology,
++                vm.consoleInputDevice, vm.encryptedStorageBytes, vm.vmOutputCaptured,
++                vm.vmConsoleInputSupported, vm.connectVmConsole, vm.vendorDiskImage,
++                vm.os == null ? DEFAULT_OS : vm.os, vm.shouldBoostUclamp, vm.shouldUseHugepages);
++    }
++
++    /** Replicates Builder.build() validation (AOSP main, VirtualMachineConfig L2103-2134). */
++    private static void checkVmValidation(VmSpec vm) {
++        if (!vm.protectedVmSet) {
++            throw new IllegalStateException("setProtectedVm must be called explicitly");
++        }
++        if (vm.vmOutputCaptured && vm.debugLevel != 1) {
++            throw new IllegalStateException("debug level must be FULL to capture output");
++        }
++        if (vm.vmConsoleInputSupported && vm.debugLevel != 1) {
++            throw new IllegalStateException("debug level must be FULL to use console input");
++        }
++        if (vm.connectVmConsole && vm.debugLevel != 1) {
++            throw new IllegalStateException("debug level must be FULL to connect to the console");
++        }
++    }
++
++    /** A disk: public RWDisk/RODisk factory first, private (boolean, String) ctor as fallback. */
++    static Object newDisk(DiskSpec spec) throws Exception {
++        Class<?> diskClass = Class.forName(IMAGE + "$Disk");
++        try {
++            Method factory = diskClass.getMethod(spec.writable ? "RWDisk" : "RODisk", String.class);
++            Object disk = factory.invoke(null, spec.path);
++            for (PartitionSpec p : spec.partitions) {
++                disk = addPartition(disk, p);
++            }
++            return disk;
++        } catch (NoSuchMethodException e) {
++            Constructor<?> ctor = declared(diskClass, new Class<?>[]{boolean.class, String.class});
++            Object disk = ctor.newInstance(spec.writable, spec.path);
++            for (PartitionSpec p : spec.partitions) {
++                disk = addPartition(disk, p);
++            }
++            return disk;
++        }
++    }
++
++    private static Object addPartition(Object disk, PartitionSpec spec) throws Exception {
++        Class<?> partitionClass = Class.forName(IMAGE + "$Partition");
++        Constructor<?> ctor = partitionClass.getConstructor(
++                String.class, String.class, boolean.class, String.class);
++        Object partition = ctor.newInstance(spec.name, spec.imagePath, spec.writable, spec.guid);
++        Method add = disk.getClass().getMethod("addPartition", partitionClass);
++        return add.invoke(disk, partition);
++    }
++
++    /** DisplayConfig via its private (int,int,int,int,int) ctor (AOSP main L1545). */
++    static Object newDisplay(int width, int height, int horizontalDpi, int verticalDpi,
++                             int refreshRate) throws Exception {
++        if (width == 0 || height == 0) {
++            throw new IllegalStateException("width and height must be specified");
++        }
++        Class<?> type = Class.forName(IMAGE + "$DisplayConfig");
++        Constructor<?> ctor = declared(type, new Class<?>[]{
++                int.class, int.class, int.class, int.class, int.class});
++        return ctor.newInstance(width, height, horizontalDpi, verticalDpi, refreshRate);
++    }
++
++    /** GpuConfig via its private 9-arg ctor (AOSP main L1831). */
++    static Object newGpu(String backend, String[] contextTypes, String pciAddress,
++                         String rendererFeatures, boolean egl, boolean gles, boolean glx,
++                         boolean surfaceless, boolean vulkan) throws Exception {
++        Class<?> type = Class.forName(IMAGE + "$GpuConfig");
++        Constructor<?> ctor = declared(type, new Class<?>[]{
++                String.class, String[].class, String.class, String.class,
++                boolean.class, boolean.class, boolean.class, boolean.class, boolean.class});
++        return ctor.newInstance(backend, contextTypes, pciAddress, rendererFeatures,
++                egl, gles, glx, surfaceless, vulkan);
++    }
++
++    /** AudioConfig via its private (boolean, boolean) ctor (AOSP main L1383). */
++    static Object newAudio(boolean useMicrophone, boolean useSpeaker) throws Exception {
++        Class<?> type = Class.forName(IMAGE + "$AudioConfig");
++        Constructor<?> ctor = declared(type, new Class<?>[]{boolean.class, boolean.class});
++        return ctor.newInstance(useMicrophone, useSpeaker);
++    }
++
++    /** UsbConfig via its public (boolean) ctor (AOSP main L1269). */
++    static Object newUsb(boolean useController) throws Exception {
++        Class<?> type = Class.forName(IMAGE + "$UsbConfig");
++        Constructor<?> ctor = type.getConstructor(boolean.class);
++        return ctor.newInstance(useController);
++    }
++
++    // ------------------------------------------------------------------
++    // Route B: PersistableBundle + fromPersistableBundle.
++    // Key names copied verbatim from AOSP main:
++    //   VirtualMachineConfig L194-233 (VERSION=10) and
++    //   VirtualMachineCustomImageConfig L61-103.
++    // ------------------------------------------------------------------
++
++    /** Build a VM config by asking the framework to rebuild it from a bundle. */
++    static Object buildVmFromBundle(Context context, ImageSpec image, VmSpec vm) throws Exception {
++        checkVmValidation(vm);
++        PersistableBundle bundle = vmBundle(context, image, vm);
++        Class<?> vmClass = Class.forName(VM);
++        Method from;
++        try {
++            from = vmClass.getDeclaredMethod("fromPersistableBundle", PersistableBundle.class);
++        } catch (NoSuchMethodException e) {
++            throw new NoSuchMethodException(
++                    "VirtualMachineConfig.fromPersistableBundle not found on this build: "
++                            + AvfBuilderCompat.describeError(e));
++        }
++        from.setAccessible(true);
++        Object config = from.invoke(null, bundle);
++        if (config == null) {
++            throw new IllegalStateException("fromPersistableBundle returned null");
++        }
++        return config;
++    }
++
++    /** VM-level bundle. Only non-default / non-null values are written, mirroring serialize(). */
++    static PersistableBundle vmBundle(Context context, ImageSpec image, VmSpec vm) {
++        PersistableBundle b = new PersistableBundle();
++        b.putInt("version", BUNDLE_VERSION);
++        String packageName = context.getPackageName();
++        if (packageName != null) b.putString("packageName", packageName);
++        if (vm.apkPath != null) b.putString("apkPath", vm.apkPath);
++        if (vm.payloadConfigPath != null) b.putString("payloadConfigPath", vm.payloadConfigPath);
++        if (vm.payloadBinaryName != null) b.putString("payloadBinaryPath", vm.payloadBinaryName);
++        b.putPersistableBundle("customImageConfig", imageBundle(image));
++        b.putInt("debugLevel", vm.debugLevel);
++        b.putBoolean("protectedVm", vm.protectedVm);
++        if (vm.memoryBytes > 0) b.putLong("memoryBytes", vm.memoryBytes);
++        b.putInt("cpuTopology", vm.cpuTopology);
++        if (vm.consoleInputDevice != null) b.putString("consoleInputDevice", vm.consoleInputDevice);
++        if (vm.encryptedStorageBytes > 0) b.putLong("encryptedStorageBytes", vm.encryptedStorageBytes);
++        b.putBoolean("vmOutputCaptured", vm.vmOutputCaptured);
++        b.putBoolean("vmConsoleInputSupported", vm.vmConsoleInputSupported);
++        b.putBoolean("connectVmConsole", vm.connectVmConsole);
++        if (vm.vendorDiskImage != null) {
++            b.putString("vendorDiskImagePath", vm.vendorDiskImage.getAbsolutePath());
++        }
++        b.putString("os", vm.os == null ? DEFAULT_OS : vm.os);
++        if (!vm.extraApks.isEmpty()) b.putStringArray("extraApks", vm.extraApks.toArray(new String[0]));
++        b.putBoolean("shouldBoostUclamp", vm.shouldBoostUclamp);
++        b.putBoolean("shouldUseHugepages", vm.shouldUseHugepages);
++        return b;
++    }
++
++    /** Image-level bundle. Partition arrays are ALWAYS written per disk (even empty):
++     *  AOSP's CustomImageConfig.from() dereferences them without a null check. */
++    static PersistableBundle imageBundle(ImageSpec image) {
++        PersistableBundle b = new PersistableBundle();
++        b.putString("name", image.name);
++        b.putString("kernel", image.kernelPath);
++        b.putString("initrd", image.initrdPath);
++        b.putString("bootloader", image.bootloaderPath);
++        if (!image.params.isEmpty()) b.putStringArray("params", image.params.toArray(new String[0]));
++        if (!image.disks.isEmpty()) {
++            boolean[] writables = new boolean[image.disks.size()];
++            String[] images = new String[image.disks.size()];
++            for (int i = 0; i < image.disks.size(); i++) {
++                DiskSpec disk = image.disks.get(i);
++                writables[i] = disk.writable;
++                images[i] = disk.path == null ? "" : disk.path;
++                List<PartitionSpec> parts = disk.partitions;
++                String[] labels = new String[parts.size()];
++                String[] partImages = new String[parts.size()];
++                boolean[] partWritables = new boolean[parts.size()];
++                String[] guids = new String[parts.size()];
++                for (int j = 0; j < parts.size(); j++) {
++                    labels[j] = parts.get(j).name;
++                    partImages[j] = parts.get(j).imagePath;
++                    partWritables[j] = parts.get(j).writable;
++                    guids[j] = parts.get(j).guid == null ? "" : parts.get(j).guid;
++                }
++                b.putStringArray("partition_labels_" + i, labels);
++                b.putStringArray("partition_images_" + i, partImages);
++                b.putBooleanArray("partition_writables_" + i, partWritables);
++                b.putStringArray("partition_guids_" + i, guids);
++            }
++            b.putBooleanArray("disk_writables", writables);
++            b.putStringArray("disk_images", images);
++        }
++        b.putPersistableBundle("display_config", displayBundle(image.displayConfig));
++        b.putBoolean("touch", image.touch);
++        b.putBoolean("keyboard", image.keyboard);
++        b.putBoolean("mouse", image.mouse);
++        b.putBoolean("switches", image.switches);
++        b.putBoolean("network", image.network);
++        b.putPersistableBundle("gpu", gpuBundle(image.gpuConfig));
++        b.putPersistableBundle("audio_config", audioBundle(image.audioConfig));
++        b.putBoolean("trackpad", image.trackpad);
++        b.putBoolean("auto_memory_balloon", image.autoMemoryBalloon);
++        b.putPersistableBundle("usb_config", usbBundle(image.usbConfig));
++        return b;
++    }
++
++    /**
++     * A sub-config object was built by the direct route, so its values live in
++     * the framework object. Read them back reflectively for the bundle route.
++     * If a getter is blocked on this build, the sub-bundle is omitted (null),
++     * which from() treats as "no such config" — better than failing the
++     * whole bundle route. Callers that need an exact sub-config should prefer
++     * the direct route, which does not round-trip through getters.
++     */
++    private static PersistableBundle displayBundle(Object display) {
++        if (display == null) return null;
++        try {
++            PersistableBundle b = new PersistableBundle();
++            b.putInt("width", (int) call(display, "getWidth"));
++            b.putInt("height", (int) call(display, "getHeight"));
++            b.putInt("horizontal_dpi", (int) call(display, "getHorizontalDpi"));
++            b.putInt("vertical_dpi", (int) call(display, "getVerticalDpi"));
++            b.putInt("refresh_rate", (int) call(display, "getRefreshRate"));
++            return b;
++        } catch (Exception e) {
++            return null;
++        }
++    }
++
++    private static PersistableBundle gpuBundle(Object gpu) {
++        if (gpu == null) return null;
++        try {
++            PersistableBundle b = new PersistableBundle();
++            b.putString("backend", (String) call(gpu, "getBackend"));
++            b.putStringArray("context_types", (String[]) call(gpu, "getContextTypes"));
++            b.putString("pci_address", (String) call(gpu, "getPciAddress"));
++            b.putString("renderer_features", (String) call(gpu, "getRendererFeatures"));
++            b.putBoolean("renderer_use_egl", (boolean) call(gpu, "getRendererUseEgl"));
++            b.putBoolean("renderer_use_gles", (boolean) call(gpu, "getRendererUseGles"));
++            b.putBoolean("renderer_use_glx", (boolean) call(gpu, "getRendererUseGlx"));
++            b.putBoolean("renderer_use_surfaceless", (boolean) call(gpu, "getRendererUseSurfaceless"));
++            b.putBoolean("renderer_use_vulkan", (boolean) call(gpu, "getRendererUseVulkan"));
++            return b;
++        } catch (Exception e) {
++            return null;
++        }
++    }
++
++    private static PersistableBundle audioBundle(Object audio) {
++        if (audio == null) return null;
++        try {
++            PersistableBundle b = new PersistableBundle();
++            b.putBoolean("use_microphone", (boolean) call(audio, "useMicrophone"));
++            b.putBoolean("use_speaker", (boolean) call(audio, "useSpeaker"));
++            return b;
++        } catch (Exception e) {
++            return null;
++        }
++    }
++
++    private static PersistableBundle usbBundle(Object usb) {
++        if (usb == null) return null;
++        try {
++            PersistableBundle b = new PersistableBundle();
++            b.putBoolean("use_controller", (boolean) call(usb, "getUsbController"));
++            return b;
++        } catch (Exception e) {
++            return null;
++        }
++    }
++
++    private static Object call(Object target, String method) throws Exception {
++        return target.getClass().getMethod(method).invoke(target);
++    }
++
++    // ------------------------------------------------------------------
++    // Reflection helpers.
++    // ------------------------------------------------------------------
++
++    /** Public constructor first (Android 16 path), declared + setAccessible second. */
++    private static Constructor<?> publicOrDeclared(Class<?> type, Class<?>[] params)
++            throws ReflectiveOperationException {
++        try {
++            return type.getConstructor(params);
++        } catch (NoSuchMethodException e) {
++            return declared(type, params);
++        }
++    }
++
++    /** Declared constructor with accessibility forced. v3: if plain reflection
++     *  cannot see the constructor (hidden-API filtering), fall back to the
++     *  vendored HiddenApiBypass library's Unsafe-based getter. Catch
++     *  Throwable: a failed library initialisation is an Error, not an
++     *  Exception, and must be reported as a blocked entry, not crash the
++     *  caller. */
++    private static Constructor<?> declared(Class<?> type, Class<?>[] params)
++            throws ReflectiveOperationException {
++        try {
++            Constructor<?> ctor = type.getDeclaredConstructor(params);
++            ctor.setAccessible(true);
++            return ctor;
++        } catch (NoSuchMethodException plainFailure) {
++            try {
++                Constructor<?> bypassed =
++                        org.lsposed.hiddenapibypass.HiddenApiBypass.getDeclaredConstructor(type, params);
++                bypassed.setAccessible(true);
++                return bypassed;
++            } catch (Throwable bypassFailure) {
++                // Prefer the plain failure (the informative one) if the
++                // bypass path also failed to even initialise.
++                if (bypassFailure instanceof NoSuchMethodException) {
++                    throw plainFailure;
++                }
++                throw new NoSuchMethodException(
++                        "AvfDirectConfig: " + type.getName() + " constructor not reachable; plain: "
++                                + AvfBuilderCompat.describeError(plainFailure)
++                                + "; HiddenApiBypass: "
++                                + AvfBuilderCompat.describeError(bypassFailure));
++            }
++        }
++    }
++
++    // ------------------------------------------------------------------
++    // Entry-point probe: which of v2's reflective entry points does THIS
++    // build actually expose? Appended to the surface dump. Never throws.
++    // ------------------------------------------------------------------
++
++    static String probeEntryPoints() {
++        // v3: exemption first, so the v2 lines below report what plain
++        // reflection sees AFTER the exemption attempt (directly comparable
++        // with the test2 surface file), and the v3 section after them reports
++        // what the library's Unsafe-based getters see.
++        AvfHiddenApiExemption.ensureExempted();
++        StringBuilder out = new StringBuilder();
++        out.append("ENTRY POINTS (v2 direct/bundle routes):\n");
++        probeCtor(out, "CustomImageConfig 18-arg public ctor", IMAGE,
++                new Class<?>[]{String.class, String.class, String.class, String.class,
++                        String[].class, arrayClass(IMAGE + "$Disk"), arrayClass(IMAGE + "$SharedPath"),
++                        classOrNull(IMAGE + "$DisplayConfig"),
++                        boolean.class, boolean.class, boolean.class, boolean.class, boolean.class,
++                        classOrNull(IMAGE + "$GpuConfig"), classOrNull(IMAGE + "$AudioConfig"),
++                        boolean.class, boolean.class, classOrNull(IMAGE + "$UsbConfig")}, true);
++        probeCtor(out, "UsbConfig(boolean) public ctor", IMAGE + "$UsbConfig",
++                new Class<?>[]{boolean.class}, true);
++        probeCtor(out, "AudioConfig(boolean,boolean) private ctor", IMAGE + "$AudioConfig",
++                new Class<?>[]{boolean.class, boolean.class}, false);
++        probeCtor(out, "DisplayConfig(int,int,int,int,int) private ctor", IMAGE + "$DisplayConfig",
++                new Class<?>[]{int.class, int.class, int.class, int.class, int.class}, false);
++        probeCtor(out, "GpuConfig 9-arg private ctor", IMAGE + "$GpuConfig",
++                new Class<?>[]{String.class, String[].class, String.class, String.class,
++                        boolean.class, boolean.class, boolean.class, boolean.class, boolean.class}, false);
++        probeCtor(out, "Disk(boolean,String) private ctor", IMAGE + "$Disk",
++                new Class<?>[]{boolean.class, String.class}, false);
++        probeCtor(out, "VirtualMachineConfig 19-arg private ctor", VM,
++                new Class<?>[]{String.class, String.class, List.class, String.class, String.class,
++                        classOrNull(IMAGE), int.class, boolean.class, long.class, int.class,
++                        String.class, long.class, boolean.class, boolean.class, boolean.class,
++                        File.class, String.class, boolean.class, boolean.class}, false);
++        probeMethod(out, "Disk.RWDisk(String) public static", IMAGE + "$Disk",
++                "RWDisk", new Class<?>[]{String.class});
++        probeMethod(out, "Disk.RODisk(String) public static", IMAGE + "$Disk",
++                "RODisk", new Class<?>[]{String.class});
++        probeDeclaredMethod(out, "VirtualMachineConfig.fromPersistableBundle (private static)",
++                VM, "fromPersistableBundle", new Class<?>[]{PersistableBundle.class});
++        probeDeclaredMethod(out, "VirtualMachineCustomImageConfig.from (package static)",
++                IMAGE, "from", new Class<?>[]{PersistableBundle.class});
++        probeDeclaredMethod(out, "VirtualMachineConfig.toVsRawConfig (private, Windows path)",
++                VM, "toVsRawConfig", new Class<?>[0]);
++        probeMethod(out, "VirtualMachineManager.create(String, VirtualMachineConfig)",
++                AVF + "VirtualMachineManager", "create",
++                new Class<?>[]{String.class, classOrNull(VM)});
++        probeMethod(out, "VirtualMachineManager.getCapabilities()",
++                AVF + "VirtualMachineManager", "getCapabilities", new Class<?>[0]);
++        // v3: re-scan the decisive members through the vendored HiddenApiBypass
++        // library's Unsafe-based getters, after the exemption attempt. If
++        // these are OK while the v2 lines above are BLOCKED, the members
++        // exist and only the exemption (or the Unsafe getter) can reach them.
++        // If these are BLOCKED too, the members are almost certainly gone
++        // from this build rather than merely filtered -- and no further
++        // reflection trick can help. Never throws.
++        out.append("ENTRY POINTS (v3 hidden-api exemption):\n");
++        out.append("  ").append(AvfHiddenApiExemption.ensureExempted()).append("\n");
++        probeBypassCtor(out, "Builder no-arg ctor via HiddenApiBypass",
++                IMAGE + "$Builder", new Class<?>[0]);
++        probeBypassCtor(out, "CustomImageConfig 18-arg ctor via HiddenApiBypass", IMAGE,
++                new Class<?>[]{String.class, String.class, String.class, String.class,
++                        String[].class, arrayClass(IMAGE + "$Disk"), arrayClass(IMAGE + "$SharedPath"),
++                        classOrNull(IMAGE + "$DisplayConfig"),
++                        boolean.class, boolean.class, boolean.class, boolean.class, boolean.class,
++                        classOrNull(IMAGE + "$GpuConfig"), classOrNull(IMAGE + "$AudioConfig"),
++                        boolean.class, boolean.class, classOrNull(IMAGE + "$UsbConfig")});
++        probeBypassMethod(out, "VirtualMachineConfig.fromPersistableBundle via HiddenApiBypass",
++                VM, "fromPersistableBundle", new Class<?>[]{PersistableBundle.class});
++        return out.toString();
++    }
++
++    private static Class<?> classOrNull(String name) {
++        try {
++            return Class.forName(name);
++        } catch (Exception | LinkageError e) {
++            return null;
++        }
++    }
++
++    private static Class<?> arrayClass(String componentName) {
++        Class<?> component = classOrNull(componentName);
++        if (component == null) return null;
++        return Array.newInstance(component, 0).getClass();
++    }
++
++    private static void probeCtor(StringBuilder out, String label, String className,
++                                  Class<?>[] params, boolean pub) {
++        try {
++            Class<?> type = Class.forName(className);
++            for (Class<?> p : params) {
++                if (p == null) {
++                    out.append("  ").append(label).append(": BLOCKED (parameter class missing)\n");
++                    return;
++                }
++            }
++            Constructor<?> ctor = pub ? type.getConstructor(params) : type.getDeclaredConstructor(params);
++            if (!pub) ctor.setAccessible(true);
++            out.append("  ").append(label).append(": OK\n");
++        } catch (Exception | LinkageError e) {
++            out.append("  ").append(label).append(": BLOCKED ")
++                    .append(AvfBuilderCompat.describeError(e)).append("\n");
++        }
++    }
++
++    private static void probeMethod(StringBuilder out, String label, String className,
++                                    String method, Class<?>[] params) {
++        try {
++            Class<?> type = Class.forName(className);
++            for (Class<?> p : params) {
++                if (p == null) {
++                    out.append("  ").append(label).append(": BLOCKED (parameter class missing)\n");
++                    return;
++                }
++            }
++            type.getMethod(method, params);
++            out.append("  ").append(label).append(": OK\n");
++        } catch (Exception | LinkageError e) {
++            out.append("  ").append(label).append(": BLOCKED ")
++                    .append(AvfBuilderCompat.describeError(e)).append("\n");
++        }
++    }
++
++    private static void probeDeclaredMethod(StringBuilder out, String label, String className,
++                                            String method, Class<?>[] params) {
++        try {
++            Class<?> type = Class.forName(className);
++            Method m = type.getDeclaredMethod(method, params);
++            m.setAccessible(true);
++            out.append("  ").append(label).append(": OK\n");
++        } catch (Exception | LinkageError e) {
++            out.append("  ").append(label).append(": BLOCKED ")
++                    .append(AvfBuilderCompat.describeError(e)).append("\n");
++        }
++    }
++
++    /** v3: same probe through the HiddenApiBypass Unsafe-based getters. */
++    private static void probeBypassCtor(StringBuilder out, String label, String className,
++                                        Class<?>[] params) {
++        try {
++            Class<?> type = Class.forName(className);
++            for (Class<?> p : params) {
++                if (p == null) {
++                    out.append("  ").append(label).append(": BLOCKED (parameter class missing)\n");
++                    return;
++                }
++            }
++            org.lsposed.hiddenapibypass.HiddenApiBypass.getDeclaredConstructor(type, params);
++            out.append("  ").append(label).append(": OK\n");
++        } catch (Throwable e) {
++            out.append("  ").append(label).append(": BLOCKED ")
++                    .append(AvfHiddenApiExemption.rootCause(e)).append("\n");
++        }
++    }
++
++    /** v3: same probe through the HiddenApiBypass Unsafe-based getters. */
++    private static void probeBypassMethod(StringBuilder out, String label, String className,
++                                          String method, Class<?>[] params) {
++        try {
++            Class<?> type = Class.forName(className);
++            org.lsposed.hiddenapibypass.HiddenApiBypass.getDeclaredMethod(type, method, params);
++            out.append("  ").append(label).append(": OK\n");
++        } catch (Throwable e) {
++            out.append("  ").append(label).append(": BLOCKED ")
++                    .append(AvfHiddenApiExemption.rootCause(e)).append("\n");
++        }
++    }
++}
+diff --git a/android-app/src/com/example/winavf/AvfHiddenApiExemption.java b/android-app/src/com/example/winavf/AvfHiddenApiExemption.java
+new file mode 100644
+index 0000000..1150a16
+--- /dev/null
++++ b/android-app/src/com/example/winavf/AvfHiddenApiExemption.java
+@@ -0,0 +1,113 @@
++// SPDX-License-Identifier: LicenseRef-UAVF-1.0
++package com.example.winavf;
++
++/**
++ * Android 17 (API 37) compatibility, v3: hidden-API exemption for the AVF
++ * reflection in {@link AvfBuilderCompat} and {@link AvfDirectConfig}.
++ *
++ * <p>Why v3 exists (evidence from the v2 test build 1.2-a17-test2/17 on a vivo
++ * X200s, Android 17 / API 37, diagnostics 2026-12-03):
++ *
++ * <pre>
++ * VM creation = Failed
++ * DETAILS=... | Direct/bundle: Exception: AvfDirectConfig: no usable route
++ *   on this Android build. Direct: NoSuchMethodException:
++ *   ...VirtualMachineCustomImageConfig$Disk.&lt;init&gt; [boolean, class
++ *   java.lang.String] | Bundle: NoSuchMethodException:
++ *   VirtualMachineConfig.fromPersistableBundle not found on this build ...
++ *   ROUTE=failed(direct+Bundle)
++ *   SURFACE_AUDIT=AVF builder surface saved to .../avf-builder-surface-api37.txt
++ * </pre>
++ *
++ * and the surface file showed the whole {@code CustomImageConfig} subtree
++ * with <b>zero</b> visible constructors and <b>zero</b> visible methods
++ * (Builder, Disk, DisplayConfig, GpuConfig, AudioConfig, UsbConfig and all
++ * their Builders), while {@code VirtualMachineManager.create()} and
++ * {@code VirtualMachineConfig$Builder(Context)} are fine. v2's direct and
++ * bundle routes both failed for the same reason as v1's Builder route: the
++ * members are not visible to this app at all.
++ *
++ * <p>v3's hypothesis: the members still exist in the runtime classes and are
++ * only hidden by ART's hidden-API filtering (the classes themselves load
++ * fine, and AOSP main still declares all of them). The vendored LSPosed
++ * AndroidHiddenApiBypass library (v6.2, see
++ * {@code org.lsposed.hiddenapibypass}) can lift that filtering for the whole
++ * process by calling {@code VMRuntime.setHiddenApiExemptions("L")} through
++ * its Unsafe-based ArtMethod patching -- no plain reflection on the hidden
++ * method itself, which is exactly why the library exists. If the exemption
++ * succeeds, the plain {@code getDeclaredConstructor} / {@code getDeclaredMethod}
++ * calls in v1/v2 start seeing the members again and the Builder route works
++ * as on Android 16.
++ *
++ * <p>Honest limits (read before betting on v3):
++ * <ul>
++ *   <li>The library's Android 17 support is <b>unconfirmed</b>: v6.2 fixes an
++ *       Android 16 crash and its code already guards field-handle support
++ *       with {@code SDK_INT < 37}, which shows the authors know API 37
++ *       changed something, but no release is tagged as Android 17 tested.
++ *       The library's static initializer reads ART internal layouts through
++ *       Unsafe; if those layouts moved again on API 37, the class fails to
++ *       initialise and the exemption call throws -- caught here, never fatal.
++ *   <li>If vivo actually <b>removed</b> the members from the framework
++ *       classes on this build (rather than merely filtering them), no
++ *       exemption can bring them back. The v3 probe section in
++ *       {@link AvfDirectConfig#probeEntryPoints()} distinguishes the two
++ *       cases: it re-scans the decisive members through the library's
++ *       Unsafe-based getters after the exemption attempt.
++ *   <li>Hidden-API access flags are cached per member at first access, so
++ *       the exemption must run <b>before</b> any AVF reflection in the
++ *       process. That is why {@link UavfApplication#onCreate()} calls this
++ *       first; the defensive calls in AvfBuilderCompat / AvfDirectConfig
++ *       are belt-and-braces for any other entry point.
++ * </ul>
++ *
++ * <p>This class never throws: every failure is captured as a one-line status
++ * string that the compatibility probe appends to its DETAILS line.
++ */
++final class AvfHiddenApiExemption {
++    private static volatile boolean sAttempted = false;
++    private static volatile String sStatus = "HIDDEN_API_EXEMPTION=not-attempted";
++
++    private AvfHiddenApiExemption() {}
++
++    /**
++     * Attempt the exemption once per process. Idempotent, thread-safe, never
++     * throws. Returns the one-line status, e.g.
++     * {@code HIDDEN_API_EXEMPTION=OK} or
++     * {@code HIDDEN_API_EXEMPTION=FAILED(<root cause>)}.
++     */
++    static synchronized String ensureExempted() {
++        if (sAttempted) {
++            return sStatus;
++        }
++        sAttempted = true;
++        try {
++            boolean ok = org.lsposed.hiddenapibypass.HiddenApiBypass
++                    .addHiddenApiExemptions("L");
++            sStatus = ok
++                    ? "HIDDEN_API_EXEMPTION=OK"
++                    : "HIDDEN_API_EXEMPTION=FAILED(setHiddenApiExemptions returned false)";
++        } catch (Throwable e) {
++            sStatus = "HIDDEN_API_EXEMPTION=FAILED(" + rootCause(e) + ")";
++        }
++        return sStatus;
++    }
++
++    /** Cached status line; "not-attempted" if {@link #ensureExempted()} never ran. */
++    static String status() {
++        return sStatus;
++    }
++
++    /** Deepest cause, one line, so ExceptionInInitializerError chains stay readable. */
++    static String rootCause(Throwable error) {
++        Throwable root = error;
++        int depth = 0;
++        while (root.getCause() != null && root.getCause() != root && depth < 8) {
++            root = root.getCause();
++            depth++;
++        }
++        String message = root.getMessage();
++        return root.getClass().getSimpleName()
++                + (message == null ? "" : ": " + message);
++    }
++}
+diff --git a/android-app/src/com/example/winavf/ConsoleLoopbackProbe.java b/android-app/src/com/example/winavf/ConsoleLoopbackProbe.java
+index 1188fe9..56b1fe0 100644
+--- a/android-app/src/com/example/winavf/ConsoleLoopbackProbe.java
++++ b/android-app/src/com/example/winavf/ConsoleLoopbackProbe.java
+@@ -127,14 +127,59 @@ final class ConsoleLoopbackProbe {
+     }
+ 
+     private Object buildConfig(File kernel) throws Exception {
++        Object config;
++        try {
++            config = buildConfigBuilder(kernel);
++            AvfDirectConfig.note("builder");
++        } catch (Exception builderError) {
++            // v2: Builder() has no usable constructor on this Android 17 build.
++            try {
++                config = buildConfigDirect(kernel);
++            } catch (Exception directError) {
++                throw new Exception("Builder: " + AvfBuilderCompat.describeError(builderError)
++                        + " | Direct/bundle: " + AvfBuilderCompat.describeError(directError));
++            }
++        }
++        if (!Boolean.TRUE.equals(invoke(config, "isVmConsoleInputSupported"))) {
++            throw new IllegalStateException("Console input was not persisted in loopback config");
++        }
++        return config;
++    }
++
++    /** v2 fallback: the same loopback config, built without any Builder. */
++    private Object buildConfigDirect(File kernel) throws Exception {
++        AvfDirectConfig.ImageSpec image = new AvfDirectConfig.ImageSpec();
++        image.name = VM;
++        image.osName = "winavf-console-binary-echo";
++        image.kernelPath = kernel.getAbsolutePath();
++        AvfDirectConfig.VmSpec vm = new AvfDirectConfig.VmSpec();
++        vm.protectedVmSet = true;
++        vm.protectedVm = false;
++        vm.debugLevel = 1;
++        try {
++            vm.cpuTopology = Class.forName(AVF + "VirtualMachineConfig")
++                    .getField("CPU_TOPOLOGY_ONE_CPU").getInt(null);
++        } catch (Exception ignored) {
++            vm.cpuTopology = 0;
++        }
++        vm.memoryBytes = 512L << 20;
++        vm.consoleInputDevice = "ttyS0";
++        vm.vmOutputCaptured = true;
++        vm.vmConsoleInputSupported = true;
++        return AvfDirectConfig.buildVmConfig(context, image, vm);
++    }
++
++    private Object buildConfigBuilder(File kernel) throws Exception {
+         Class<?> imageType = Class.forName(AVF + "VirtualMachineCustomImageConfig");
+-        Object image = Class.forName(imageType.getName() + "$Builder").getConstructor().newInstance();
++        Object image = AvfBuilderCompat.newBuilder(
++                Class.forName(imageType.getName() + "$Builder"));
+         set(image, "setName", String.class, VM);
+         set(image, "setOsName", String.class, "winavf-console-binary-echo");
+         set(image, "setKernelPath", String.class, kernel.getAbsolutePath());
+ 
+         Class<?> configType = Class.forName(AVF + "VirtualMachineConfig");
+-        Object builder = Class.forName(configType.getName() + "$Builder").getConstructor(Context.class).newInstance(context);
++        Object builder = AvfBuilderCompat.newBuilder(
++                Class.forName(configType.getName() + "$Builder"), context);
+         set(builder, "setProtectedVm", boolean.class, false);
+         set(builder, "setDebugLevel", int.class, 1);
+         set(builder, "setCpuTopology", int.class, configType.getField("CPU_TOPOLOGY_ONE_CPU").getInt(null));
+@@ -143,11 +188,7 @@ final class ConsoleLoopbackProbe {
+         set(builder, "setVmOutputCaptured", boolean.class, true);
+         set(builder, "setVmConsoleInputSupported", boolean.class, true);
+         set(builder, "setCustomImageConfig", imageType, invoke(image, "build"));
+-        Object config = invoke(builder, "build");
+-        if (!Boolean.TRUE.equals(invoke(config, "isVmConsoleInputSupported"))) {
+-            throw new IllegalStateException("Console input was not persisted in loopback config");
+-        }
+-        return config;
++        return invoke(builder, "build");
+     }
+ 
+     private static void set(Object owner, String method, Class<?> type, Object value) throws Exception {
+diff --git a/android-app/src/com/example/winavf/DiagnosticCommands.java b/android-app/src/com/example/winavf/DiagnosticCommands.java
+index 229a733..11cd3dd 100644
+--- a/android-app/src/com/example/winavf/DiagnosticCommands.java
++++ b/android-app/src/com/example/winavf/DiagnosticCommands.java
+@@ -141,6 +141,9 @@ final class DiagnosticCommands {
+       debugWorker(intent, "vsock_hello_probe", "WinAVF-vsock-hello", () -> launches.startWindows(DiagnosticVmLaunches.WindowsProbe.WINPE_HELLO));
+       debugWorker(intent, "rollback", "WinAVF-rollback", host::rollback);
+       debugWorker(intent, "audit", "WinAVF-audit", avf::auditCapabilities);
++      // v2: manual re-run of the Android 17 builder-surface dump (the
++      // compatibility probe now also runs it automatically on every check).
++      debugWorker(intent, "builder_surface_audit", "WinAVF-builder-surface-audit", avf::auditBuilderSurface);
+       if (debugAction(intent, "synthetic_frame")) this.emitSyntheticFrameForSurfaceAudit();
+       debugWorker(intent, "display_host_audit", "WinAVF-display-audit", avf::auditDisplayAccess);
+       debugWorker(intent, "console_input_api_probe", "WinAVF-console-input-api", avf::probeConsoleInput);
+diff --git a/android-app/src/com/example/winavf/DiagnosticVmConfig.java b/android-app/src/com/example/winavf/DiagnosticVmConfig.java
+index dcaaa62..8063bc2 100644
+--- a/android-app/src/com/example/winavf/DiagnosticVmConfig.java
++++ b/android-app/src/com/example/winavf/DiagnosticVmConfig.java
+@@ -17,10 +17,62 @@ final class DiagnosticVmConfig {
+ 
+     static Object build(Context context, String name, File kernel, File disk, boolean keyboard,
+                         String kernelParameters) throws Exception {
++        try {
++            Object result = buildBuilder(context, name, kernel, disk, keyboard, kernelParameters);
++            AvfDirectConfig.note("builder");
++            return result;
++        } catch (Exception builderError) {
++            // v2: Builder() has no usable constructor on this Android 17 build.
++            try {
++                return buildDirect(context, name, kernel, disk, keyboard, kernelParameters);
++            } catch (Exception directError) {
++                throw new Exception("Builder: " + AvfBuilderCompat.describeError(builderError)
++                        + " | Direct/bundle: " + AvfBuilderCompat.describeError(directError));
++            }
++        }
++    }
++
++    /** v2 fallback: the same diagnostic config, built without any Builder. */
++    private static Object buildDirect(Context context, String name, File kernel, File disk,
++                                      boolean keyboard, String kernelParameters) throws Exception {
++        AvfDirectConfig.ImageSpec image = new AvfDirectConfig.ImageSpec();
++        image.name = name;
++        image.osName = "winavf";
++        image.kernelPath = kernel.getAbsolutePath();
++        if (kernelParameters != null && !kernelParameters.isEmpty()) {
++            image.params.add(kernelParameters);
++        }
++        image.network = true;
++        image.autoMemoryBalloon = true;
++        image.disks.add(new AvfDirectConfig.DiskSpec(disk.getAbsolutePath(), true));
++        image.displayConfig = AvfDirectConfig.newDisplay(1280, 800, 160, 160, 60);
++        image.keyboard = keyboard;
++        // Builder defaults (AOSP main GpuConfig.Builder): egl/gles/surfaceless on.
++        image.gpuConfig = AvfDirectConfig.newGpu(null, null, null, null, true, true, false, true, false);
++        AvfDirectConfig.VmSpec vm = new AvfDirectConfig.VmSpec();
++        vm.protectedVmSet = true;
++        vm.protectedVm = false;
++        vm.memoryBytes = 4L << 30;
++        try {
++            vm.cpuTopology = Class.forName(AVF + "VirtualMachineConfig")
++                    .getField("CPU_TOPOLOGY_ONE_CPU").getInt(null);
++        } catch (Exception ignored) {
++            vm.cpuTopology = 0;
++        }
++        vm.debugLevel = 1;
++        vm.consoleInputDevice = "ttyS0";
++        vm.vmOutputCaptured = true;
++        vm.vmConsoleInputSupported = true;
++        return AvfDirectConfig.buildVmConfig(context, image, vm);
++    }
++
++    private static Object buildBuilder(Context context, String name, File kernel, File disk, boolean keyboard,
++                        String kernelParameters) throws Exception {
+         Class<?> imageType = Class.forName(AVF + "VirtualMachineCustomImageConfig");
+         Object image = imageConfig(imageType, name, kernel, disk, keyboard, kernelParameters);
+         Class<?> vmType = Class.forName(AVF + "VirtualMachineConfig");
+-        Object vm = Class.forName(vmType.getName() + "$Builder").getConstructor(Context.class).newInstance(context);
++        Object vm = AvfBuilderCompat.newBuilder(
++                Class.forName(vmType.getName() + "$Builder"), context);
+         set(vm, "setProtectedVm", boolean.class, false);
+         set(vm, "setMemoryBytes", long.class, 4L << 30);
+         set(vm, "setCpuTopology", int.class, vmType.getField("CPU_TOPOLOGY_ONE_CPU").getInt(null));
+@@ -44,4 +96,4 @@ final class DiagnosticVmConfig {
+         }
+-        set(image, "useNetwork", boolean.class, false);
++        set(image, "useNetwork", boolean.class, true);
+         set(image, "useAutoMemoryBalloon", boolean.class, true);
+         Class<?> diskType = Class.forName(prefix + "$Disk");
+@@ -66,7 +118,8 @@ final class DiagnosticVmConfig {
+     }
+ 
+     private static Object newBuilder(String type) throws Exception {
+-        return Class.forName(type + "$Builder").getConstructor().newInstance();
++        // Android 17 compat: see AvfBuilderCompat. Do not restore getConstructor().
++        return AvfBuilderCompat.newBuilder(Class.forName(type + "$Builder"));
+     }
+ 
+     private static void set(Object builder, String property, Class<?> type, Object value) throws Exception {
+diff --git a/android-app/src/com/example/winavf/UavfApplication.java b/android-app/src/com/example/winavf/UavfApplication.java
+new file mode 100644
+index 0000000..ccc2c5e
+--- /dev/null
++++ b/android-app/src/com/example/winavf/UavfApplication.java
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: LicenseRef-UAVF-1.0
++package com.example.winavf;
++
++import android.app.Application;
++
++/**
++ * Android 17 (API 37) compatibility, v3: the earliest hook in the app.
++ *
++ * <p>The hidden-API exemption in {@link AvfHiddenApiExemption} must run
++ * before any AVF reflection happens in a process, because ART caches hidden
++ * API access decisions per member at first access. The Application's
++ * {@code onCreate()} runs before any activity or service in every process
++ * (main, {@code :mavk}, and the foreground VM service all instantiate this
++ * class), so it is the right place. The call is best-effort and never fatal:
++ * if the exemption library fails to initialise on this build, the app still
++ * starts and the AVF probes still run and report the failure in their
++ * diagnostics instead of crashing at launch.
++ *
++ * <p>Registered in AndroidManifest.xml as {@code android:name=".UavfApplication"}
++ * on the {@code <application>} element. There was no custom Application class
++ * before v3; on Android 16 and other builds where the Builders are reachable
++ * this changes nothing except one harmless no-op exemption call per process.
++ */
++public class UavfApplication extends Application {
++    @Override
++    public void onCreate() {
++        super.onCreate();
++        AvfHiddenApiExemption.ensureExempted();
++    }
++}
+diff --git a/android-app/src/com/example/winavf/UbuntuVmConfig.java b/android-app/src/com/example/winavf/UbuntuVmConfig.java
+index c899b7f..8bc877b 100644
+--- a/android-app/src/com/example/winavf/UbuntuVmConfig.java
++++ b/android-app/src/com/example/winavf/UbuntuVmConfig.java
+@@ -24,6 +24,72 @@ final class UbuntuVmConfig {
+ 
+     static Object build(Context context, SharedPreferences prefs, Intent intent, Media media, Options options)
+             throws Exception {
++        try {
++            Object result = buildBuilder(context, prefs, intent, media, options);
++            AvfDirectConfig.note("builder");
++            return result;
++        } catch (Exception builderError) {
++            // v2: Builder() has no usable constructor on this Android 17 build.
++            try {
++                return buildDirect(context, prefs, intent, media, options);
++            } catch (Exception directError) {
++                throw new Exception("Builder: " + AvfBuilderCompat.describeError(builderError)
++                        + " | Direct/bundle: " + AvfBuilderCompat.describeError(directError));
++            }
++        }
++    }
++
++    /** v2 fallback: the same Ubuntu config, built without any Builder. */
++    private static Object buildDirect(Context context, SharedPreferences prefs, Intent intent,
++                                      Media media, Options options) throws Exception {
++        AvfDirectConfig.ImageSpec image = new AvfDirectConfig.ImageSpec();
++        image.name = options.name();
++        image.osName = "ubuntu-24.04.5-stock";
++        image.kernelPath = media.kernel().getAbsolutePath();
++        image.network = prefs.getBoolean("linux_internet_enabled", true);
++        if (prefs.getBoolean("linux_audio_output_enabled", true)
++                && prefs.getBoolean("linux_audio_avf_native_experimental", false)) {
++            image.audioConfig = AvfDirectConfig.newAudio(false, true);
++        }
++        image.autoMemoryBalloon = false;
++        image.disks.add(new AvfDirectConfig.DiskSpec(media.writableDisk().getAbsolutePath(), true));
++        if (media.iso() != null) {
++            image.disks.add(new AvfDirectConfig.DiskSpec(media.iso().getAbsolutePath(), false));
++        }
++        if (media.extraDisk() != null) {
++            image.disks.add(new AvfDirectConfig.DiskSpec(media.extraDisk().getAbsolutePath(), false));
++        }
++        image.displayConfig = AvfDirectConfig.newDisplay(
++                options.width(), options.height(), 160, 160, options.refreshHz());
++        Gpu gpu = gpu(prefs, intent, options);
++        if (gpu == null) {
++            // Builder defaults (AOSP main GpuConfig.Builder): egl/gles/surfaceless on.
++            image.gpuConfig = AvfDirectConfig.newGpu(
++                    null, null, null, null, true, true, false, true, false);
++        } else {
++            image.gpuConfig = AvfDirectConfig.newGpu(
++                    gpu.backend(), gpu.contexts(), null, gpu.features(),
++                    true, true, false, true, gpu.vulkan());
++        }
++        AvfDirectConfig.VmSpec vm = new AvfDirectConfig.VmSpec();
++        vm.protectedVmSet = true;
++        vm.protectedVm = false;
++        vm.memoryBytes = options.memoryBytes();
++        try {
++            Class<?> configType = Class.forName(FRAMEWORK + "VirtualMachineConfig");
++            vm.cpuTopology = configType.getField(options.cpuTopology()).getInt(null);
++        } catch (Exception ignored) {
++            vm.cpuTopology = 0;
++        }
++        vm.debugLevel = 1;
++        vm.consoleInputDevice = "ttyS0";
++        vm.vmOutputCaptured = true;
++        vm.vmConsoleInputSupported = true;
++        return AvfDirectConfig.buildVmConfig(context, image, vm);
++    }
++
++    private static Object buildBuilder(Context context, SharedPreferences prefs, Intent intent, Media media, Options options)
++            throws Exception {
+         Class<?> imageType = Class.forName(FRAMEWORK + "VirtualMachineCustomImageConfig");
+         Object image = builder(imageType, "");
+         set(image, "setName", String.class, options.name());
+@@ -114,7 +180,8 @@ final class UbuntuVmConfig {
+     private static Object vmConfig(Context context, Options options, Class<?> imageType, Object image)
+             throws Exception {
+         Class<?> configType = Class.forName(FRAMEWORK + "VirtualMachineConfig");
+-        Object vm = Class.forName(configType.getName() + "$Builder").getConstructor(Context.class).newInstance(context);
++        Object vm = AvfBuilderCompat.newBuilder(
++                Class.forName(configType.getName() + "$Builder"), context);
+         set(vm, "setProtectedVm", boolean.class, false);
+         set(vm, "setMemoryBytes", long.class, options.memoryBytes());
+         set(vm, "setCpuTopology", int.class, configType.getField(options.cpuTopology()).getInt(null));
+@@ -127,7 +194,8 @@ final class UbuntuVmConfig {
+     }
+ 
+     private static Object builder(Class<?> owner, String type) throws Exception {
+-        return Class.forName(owner.getName() + type + "$Builder").getConstructor().newInstance();
++        // Android 17 compat: see AvfBuilderCompat. Do not restore getConstructor().
++        return AvfBuilderCompat.newBuilder(Class.forName(owner.getName() + type + "$Builder"));
+     }
+ 
+     private static void attach(Object target, String method, Object value) throws Exception {
+diff --git a/android-app/src/com/example/winavf/WindowsAvfOwner.java b/android-app/src/com/example/winavf/WindowsAvfOwner.java
+index eafe77f..e303169 100644
+--- a/android-app/src/com/example/winavf/WindowsAvfOwner.java
++++ b/android-app/src/com/example/winavf/WindowsAvfOwner.java
+@@ -28,8 +28,60 @@ final class WindowsAvfOwner {
+ 
+     static Object rawConfig(Context context, File wrapper, File disk, long memoryBytes,
+                             boolean matchHostCpus, boolean readOnly) throws ReflectiveOperationException {
++        Object config;
++        try {
++            config = rawConfigBuilder(context, wrapper, disk, memoryBytes, matchHostCpus, readOnly);
++            AvfDirectConfig.note("builder");
++        } catch (Exception builderError) {
++            // v2: Builder() has no usable constructor on this Android 17 build.
++            try {
++                config = rawConfigDirect(context, wrapper, disk, memoryBytes, matchHostCpus, readOnly);
++            } catch (Exception directError) {
++                throw new ReflectiveOperationException("Builder: "
++                        + AvfBuilderCompat.describeError(builderError)
++                        + " | Direct/bundle: " + AvfBuilderCompat.describeError(directError));
++            }
++        }
++        Class<?> configType = Class.forName("android.system.virtualmachine.VirtualMachineConfig");
++        Method toRaw = configType.getDeclaredMethod("toVsRawConfig");
++        toRaw.setAccessible(true);
++        Object raw = toRaw.invoke(config);
++        Class<?> inputDevice = Class.forName("android.system.virtualizationservice.InputDevice");
++        raw.getClass().getField("inputDevices").set(raw, Array.newInstance(inputDevice, 0));
++        return raw;
++    }
++
++    /** v2 fallback: the same Windows raw config, built without any Builder. */
++    private static Object rawConfigDirect(Context context, File wrapper, File disk, long memoryBytes,
++                                          boolean matchHostCpus, boolean readOnly) throws Exception {
++        AvfDirectConfig.ImageSpec image = new AvfDirectConfig.ImageSpec();
++        image.name = "VmRun";
++        image.osName = "";
++        image.kernelPath = wrapper.getAbsolutePath();
++        image.network = true;
++        image.autoMemoryBalloon = true;
++        image.disks.add(new AvfDirectConfig.DiskSpec(disk.getAbsolutePath(), !readOnly));
++        AvfDirectConfig.VmSpec vm = new AvfDirectConfig.VmSpec();
++        vm.protectedVmSet = true;
++        vm.protectedVm = false;
++        vm.memoryBytes = memoryBytes;
++        try {
++            Class<?> configType = Class.forName("android.system.virtualmachine.VirtualMachineConfig");
++            vm.cpuTopology = configType.getField(
++                    matchHostCpus ? "CPU_TOPOLOGY_MATCH_HOST" : "CPU_TOPOLOGY_ONE_CPU").getInt(null);
++        } catch (Exception ignored) {
++            vm.cpuTopology = 0;
++        }
++        vm.consoleInputDevice = "ttyS0";
++        return AvfDirectConfig.buildVmConfig(context, image, vm);
++    }
++
++    private static Object rawConfigBuilder(Context context, File wrapper, File disk, long memoryBytes,
++                            boolean matchHostCpus, boolean readOnly) throws ReflectiveOperationException {
+         Class<?> custom = Class.forName("android.system.virtualmachine.VirtualMachineCustomImageConfig");
+-        Object customBuilder = Class.forName(custom.getName() + "$Builder").getConstructor().newInstance();
++        // Android 17 compat: see AvfBuilderCompat. Do not restore getConstructor().
++        Object customBuilder = AvfBuilderCompat.newBuilder(
++                Class.forName(custom.getName() + "$Builder"));
+         set(customBuilder, "setName", String.class, "VmRun");
+         set(customBuilder, "setOsName", String.class, "");
+         set(customBuilder, "setKernelPath", String.class, wrapper.getAbsolutePath());
+@@ -36,3 +88,3 @@ final class WindowsAvfOwner {
+-        set(customBuilder, "useNetwork", boolean.class, false);
++        set(customBuilder, "useNetwork", boolean.class, true);
+         set(customBuilder, "useAutoMemoryBalloon", boolean.class, true);
+         Class<?> diskType = Class.forName(custom.getName() + "$Disk");
+@@ -42,8 +94,8 @@ final class WindowsAvfOwner {
+         Object image = customBuilder.getClass().getMethod("build").invoke(customBuilder);
+ 
+         Class<?> config = Class.forName("android.system.virtualmachine.VirtualMachineConfig");
+-        Object builder = Class.forName(config.getName() + "$Builder").getConstructor(Context.class)
+-                .newInstance(context);
++        Object builder = AvfBuilderCompat.newBuilder(
++                Class.forName(config.getName() + "$Builder"), context);
+         set(builder, "setProtectedVm", boolean.class, false);
+         set(builder, "setMemoryBytes", long.class, memoryBytes);
+         int topology = config.getField(matchHostCpus ? "CPU_TOPOLOGY_MATCH_HOST" : "CPU_TOPOLOGY_ONE_CPU")
+@@ -51,12 +103,7 @@ final class WindowsAvfOwner {
+         set(builder, "setCpuTopology", int.class, topology);
+         set(builder, "setConsoleInputDevice", String.class, "ttyS0");
+         set(builder, "setCustomImageConfig", custom, image);
+-        Method toRaw = config.getDeclaredMethod("toVsRawConfig");
+-        toRaw.setAccessible(true);
+-        Object raw = toRaw.invoke(builder.getClass().getMethod("build").invoke(builder));
+-        Class<?> inputDevice = Class.forName("android.system.virtualizationservice.InputDevice");
+-        raw.getClass().getField("inputDevices").set(raw, Array.newInstance(inputDevice, 0));
+-        return raw;
++        return builder.getClass().getMethod("build").invoke(builder);
+     }
+ 
+     WindowsAvfOwner(Object raw) throws ReflectiveOperationException {
+diff --git a/android-app/src/org/lsposed/hiddenapibypass/CoreOjClassLoader.java b/android-app/src/org/lsposed/hiddenapibypass/CoreOjClassLoader.java
+new file mode 100644
+index 0000000..1184d2a
+--- /dev/null
++++ b/android-app/src/org/lsposed/hiddenapibypass/CoreOjClassLoader.java
+@@ -0,0 +1,89 @@
++/*
++ * VENDORED for U-AVF Android 17 patch v3, from LSPosed/AndroidHiddenApiBypass
++ * tag v6.2 (commit 4efc64fcada7df15e7b5ba068e774343b760270d, 2026-10-09),
++ * Apache License 2.0 (see the original LICENSE in that repository).
++ *
++ * Mechanical adaptations for the U-AVF build (plain javac, no Gradle, no
++ * AndroidX on the classpath) -- behaviour unchanged:
++ *   1. import stub.dalvik.system.VMRuntime -> import dalvik.system.VMRuntime
++ *      import stub.sun.misc.Unsafe          -> import sun.misc.Unsafe
++ *      Upstream compiles against stub.* classes and rewrites the references
++ *      to the real platform classes with ASM bytecode remapping at packaging
++ *      time. This build has no such step, so the rewrite is done here at
++ *      source level; the real classes are supplied at compile time by the
++ *      JDK (sun.misc.Unsafe) and by android-app/stub-src (dalvik.system
++ *      .VMRuntime, compile-only, never packaged -- at runtime the real
++ *      boot-classpath class is used).
++ *   2. androidx.annotation imports and @NonNull/@Nullable/@RequiresApi
++ *      annotations removed (compile-time only, no AndroidX in this build).
++ *   3. BuildConfig.DEBUG is provided by the sibling stub class
++ *      org.lsposed.hiddenapibypass.library.BuildConfig (DEBUG = false).
++ * LSPass is NOT vendored: only HiddenApiBypass is used.
++ */
++
++package org.lsposed.hiddenapibypass;
++
++import android.os.Build;
++
++
++import java.lang.invoke.MethodHandle;
++import java.lang.reflect.Executable;
++import java.lang.reflect.Field;
++
++import dalvik.system.PathClassLoader;
++
++final class CoreOjClassLoader extends PathClassLoader {
++    private final boolean useHelperStubs;
++
++    static String getBootClassPath() {
++        String bootClassPath = System.getProperty("java.boot.class.path", "");
++        assert bootClassPath != null;
++        return bootClassPath;
++    }
++
++    private static String getCoreOjPath() {
++        return getBootClassPath().split(":", 2)[0];
++    }
++
++    CoreOjClassLoader() {
++        this(getCoreOjPath(), null, true);
++    }
++
++    CoreOjClassLoader(String path) {
++        this(path, null, true);
++    }
++
++    CoreOjClassLoader(String path, ClassLoader parent) {
++        this(path, parent, false);
++    }
++
++    private CoreOjClassLoader(String path, ClassLoader parent, boolean useHelperStubs) {
++        super(path, parent);
++        this.useHelperStubs = useHelperStubs;
++    }
++
++    @Override
++    public Class<?> loadClass(String name) throws ClassNotFoundException {
++        if (Object.class.getName().equals(name)) {
++            return Object.class;
++        }
++        try {
++            return findClass(name);
++        } catch (ClassNotFoundException ignored) {
++            // no class file in jar before art moved to apex.
++        }
++        if (!useHelperStubs) {
++            return super.loadClass(name);
++        }
++        if (Executable.class.getName().equals(name)) {
++            return Helper.Executable.class;
++        } else if (MethodHandle.class.getName().equals(name)) {
++            return Helper.MethodHandle.class;
++        } else if (Class.class.getName().equals(name)) {
++            return Helper.Class.class;
++        } else if (Field.class.getName().equals(name)) {
++            return Helper.Field.class;
++        }
++        return super.loadClass(name);
++    }
++}
+diff --git a/android-app/src/org/lsposed/hiddenapibypass/Helper.java b/android-app/src/org/lsposed/hiddenapibypass/Helper.java
+new file mode 100644
+index 0000000..5ccccba
+--- /dev/null
++++ b/android-app/src/org/lsposed/hiddenapibypass/Helper.java
+@@ -0,0 +1,162 @@
++/*
++ * Copyright (C) 2021-2025 LSPosed
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++/*
++ * VENDORED for U-AVF Android 17 patch v3, from LSPosed/AndroidHiddenApiBypass
++ * tag v6.2 (commit 4efc64fcada7df15e7b5ba068e774343b760270d, 2026-10-09),
++ * Apache License 2.0 (see the original LICENSE in that repository).
++ *
++ * Mechanical adaptations for the U-AVF build (plain javac, no Gradle, no
++ * AndroidX on the classpath) -- behaviour unchanged:
++ *   1. import stub.dalvik.system.VMRuntime -> import dalvik.system.VMRuntime
++ *      import stub.sun.misc.Unsafe          -> import sun.misc.Unsafe
++ *      Upstream compiles against stub.* classes and rewrites the references
++ *      to the real platform classes with ASM bytecode remapping at packaging
++ *      time. This build has no such step, so the rewrite is done here at
++ *      source level; the real classes are supplied at compile time by the
++ *      JDK (sun.misc.Unsafe) and by android-app/stub-src (dalvik.system
++ *      .VMRuntime, compile-only, never packaged -- at runtime the real
++ *      boot-classpath class is used).
++ *   2. androidx.annotation imports and @NonNull/@Nullable/@RequiresApi
++ *      annotations removed (compile-time only, no AndroidX in this build).
++ *   3. BuildConfig.DEBUG is provided by the sibling stub class
++ *      org.lsposed.hiddenapibypass.library.BuildConfig (DEBUG = false).
++ * LSPass is NOT vendored: only HiddenApiBypass is used.
++ */
++
++package org.lsposed.hiddenapibypass;
++
++import java.lang.invoke.MethodType;
++import java.util.HashSet;
++import java.util.Set;
++
++@SuppressWarnings("unused")
++public class Helper {
++    static final Set<String> signaturePrefixes = new HashSet<>();
++    private static long[] cachedOffsetData;
++
++    public static long[] getCachedOffsetData() {
++        return cachedOffsetData;
++    }
++
++    public static void setCachedOffsetData(long[] data) {
++        if (cachedOffsetData == null && data.length == 6) {
++            cachedOffsetData = data;
++        } else {
++            throw new IllegalArgumentException();
++        }
++    }
++
++    static boolean checkArgsForInvokeMethod(java.lang.Class<?>[] params, Object[] args) {
++        if (params.length != args.length) return false;
++        for (int i = 0; i < params.length; ++i) {
++            if (params[i].isPrimitive()) {
++                if (params[i] == int.class && !(args[i] instanceof Integer)) return false;
++                else if (params[i] == byte.class && !(args[i] instanceof Byte)) return false;
++                else if (params[i] == char.class && !(args[i] instanceof Character)) return false;
++                else if (params[i] == boolean.class && !(args[i] instanceof Boolean)) return false;
++                else if (params[i] == double.class && !(args[i] instanceof Double)) return false;
++                else if (params[i] == float.class && !(args[i] instanceof Float)) return false;
++                else if (params[i] == long.class && !(args[i] instanceof Long)) return false;
++                else if (params[i] == short.class && !(args[i] instanceof Short)) return false;
++            } else if (args[i] != null && !params[i].isInstance(args[i])) return false;
++        }
++        return true;
++    }
++
++    static public class MethodHandle {
++        private final MethodType type = null;
++        private MethodType nominalType;
++        private MethodHandle cachedSpreadInvoker;
++        protected final int handleKind = 0;
++
++        // The ArtMethod* or ArtField* associated with this method handle (used by the runtime).
++        protected final long artFieldOrMethod = 0;
++    }
++
++    static final public class Class {
++        private transient ClassLoader classLoader;
++        private transient java.lang.Class<?> componentType;
++        private transient Object dexCache;
++        private transient Object extData;
++        private transient Object[] ifTable;
++        private transient String name;
++        private transient java.lang.Class<?> superClass;
++        private transient Object vtable;
++        private transient long iFields;
++        private transient long methods;
++        private transient long sFields;
++        private transient int accessFlags;
++        private transient int classFlags;
++        private transient int classSize;
++        private transient int clinitThreadId;
++        private transient int dexClassDefIndex;
++        private transient volatile int dexTypeIndex;
++        private transient int numReferenceInstanceFields;
++        private transient int numReferenceStaticFields;
++        private transient int objectSize;
++        private transient int objectSizeAllocFastPath;
++        private transient int primitiveType;
++        private transient int referenceInstanceOffsets;
++        private transient int status;
++        private transient short copiedMethodsOffset;
++        private transient short virtualMethodsOffset;
++    }
++
++    static public class AccessibleObject {
++        private boolean override;
++    }
++
++    static final public class Executable extends AccessibleObject {
++        private Class declaringClass;
++        private Class declaringClassOfOverriddenMethod;
++        private Object[] parameters;
++        private long artMethod;
++        private int accessFlags;
++    }
++
++    static final public class Field extends AccessibleObject {
++        private int accessFlags;
++        private Class declaringClass;
++        private int artFieldIndex;
++        private int offset;
++        private Class type;
++    }
++
++    @SuppressWarnings("EmptyMethod")
++    public static class NeverCall {
++        private static void a() {
++        }
++
++        private static void b() {
++        }
++
++        private static int s;
++        private static int t;
++        private int i;
++        private int j;
++    }
++
++    public static class InvokeStub {
++        private static Object invoke(Object... args) {
++            throw new IllegalStateException("Failed to invoke the method");
++        }
++
++        private InvokeStub(Object... args) {
++            throw new IllegalStateException("Failed to new a instance");
++        }
++    }
++}
+diff --git a/android-app/src/org/lsposed/hiddenapibypass/HiddenApiBypass.java b/android-app/src/org/lsposed/hiddenapibypass/HiddenApiBypass.java
+new file mode 100644
+index 0000000..3557f92
+--- /dev/null
++++ b/android-app/src/org/lsposed/hiddenapibypass/HiddenApiBypass.java
+@@ -0,0 +1,538 @@
++/*
++ * Copyright (C) 2021-2025 LSPosed
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++/*
++ * VENDORED for U-AVF Android 17 patch v3, from LSPosed/AndroidHiddenApiBypass
++ * tag v6.2 (commit 4efc64fcada7df15e7b5ba068e774343b760270d, 2026-10-09),
++ * Apache License 2.0 (see the original LICENSE in that repository).
++ *
++ * Mechanical adaptations for the U-AVF build (plain javac, no Gradle, no
++ * AndroidX on the classpath) -- behaviour unchanged:
++ *   1. import stub.dalvik.system.VMRuntime -> import dalvik.system.VMRuntime
++ *      import stub.sun.misc.Unsafe          -> import sun.misc.Unsafe
++ *      Upstream compiles against stub.* classes and rewrites the references
++ *      to the real platform classes with ASM bytecode remapping at packaging
++ *      time. This build has no such step, so the rewrite is done here at
++ *      source level; the real classes are supplied at compile time by the
++ *      JDK (sun.misc.Unsafe) and by android-app/stub-src (dalvik.system
++ *      .VMRuntime, compile-only, never packaged -- at runtime the real
++ *      boot-classpath class is used).
++ *   2. androidx.annotation imports and @NonNull/@Nullable/@RequiresApi
++ *      annotations removed (compile-time only, no AndroidX in this build).
++ *   3. BuildConfig.DEBUG is provided by the sibling stub class
++ *      org.lsposed.hiddenapibypass.library.BuildConfig (DEBUG = false).
++ * LSPass is NOT vendored: only HiddenApiBypass is used.
++ */
++
++package org.lsposed.hiddenapibypass;
++
++import android.os.Build;
++import android.util.Log;
++
++
++import org.lsposed.hiddenapibypass.library.BuildConfig;
++
++import java.lang.invoke.MethodHandle;
++import java.lang.invoke.MethodHandles;
++import java.lang.reflect.Constructor;
++import java.lang.reflect.Executable;
++import java.lang.reflect.Field;
++import java.lang.reflect.InvocationTargetException;
++import java.lang.reflect.Method;
++import java.lang.reflect.Modifier;
++import java.lang.reflect.Type;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.stream.Collectors;
++
++import dalvik.system.VMRuntime;
++import sun.misc.Unsafe;
++
++public final class HiddenApiBypass {
++    private static final String TAG = "HiddenApiBypass";
++    private static final Unsafe unsafe;
++    private static final long methodOffset;
++    private static final long classOffset;
++    private static final long artOffset;
++    private static final long methodsOffset;
++    private static final long iFieldOffset;
++    private static final long sFieldOffset;
++    private static final long artMethodSize;
++    private static final long artMethodBias;
++    private static final long artFieldSize;
++    private static final long artFieldBias;
++    private static final boolean instanceFieldHandleSupported;
++    private static final boolean staticFieldHandleSupported;
++    private static final Map<String, ClassLoader> fieldClassLoaders = new HashMap<>();
++    private static volatile long fieldDeclaringClassOffset = -1;
++    private static volatile long fieldTypeOffset = -1;
++
++    static {
++        try {
++            //noinspection JavaReflectionMemberAccess DiscouragedPrivateApi
++            unsafe = (Unsafe) Unsafe.class.getDeclaredMethod("getUnsafe").invoke(null);
++            assert unsafe != null;
++            long[] data = Helper.getCachedOffsetData();
++            if (data == null) {
++                data = readOffsetData(Helper.Executable.class, Helper.MethodHandle.class, Helper.Class.class);
++                Helper.setCachedOffsetData(data);
++            } else if (BuildConfig.DEBUG) {
++                Log.d(TAG, "Using cached offset data");
++            }
++            methodOffset = data[0];
++            classOffset = data[1];
++            artOffset = data[2];
++            methodsOffset = data[3];
++            iFieldOffset = data[4];
++            sFieldOffset = data[5];
++            long[] rtData = readOffsetDataRT(artOffset, methodsOffset, iFieldOffset);
++            artMethodSize = rtData[0];
++            artMethodBias = rtData[1];
++            artFieldSize = rtData[2];
++            artFieldBias = rtData[3];
++            instanceFieldHandleSupported = Build.VERSION.SDK_INT < 37 && isFieldHandleSupported("i", "j");
++            staticFieldHandleSupported = Build.VERSION.SDK_INT < 37 && isFieldHandleSupported("s", "t");
++        } catch (ReflectiveOperationException e) {
++            Log.e(TAG, "Initialize error", e);
++            throw new ExceptionInInitializerError(e);
++        }
++    }
++
++    private static long[] readOffsetData(Class<?> executableClass, Class<?> methodHandleClass, Class<?> classClass) throws ReflectiveOperationException {
++        long methodOffset = unsafe.objectFieldOffset(executableClass.getDeclaredField("artMethod"));
++        long classOffset = unsafe.objectFieldOffset(executableClass.getDeclaredField("declaringClass"));
++        long artOffset = unsafe.objectFieldOffset(methodHandleClass.getDeclaredField("artFieldOrMethod"));
++        long methodsOffset = unsafe.objectFieldOffset(classClass.getDeclaredField("methods"));
++        long iFieldOffset;
++        long sFieldOffset;
++        try {
++            iFieldOffset = unsafe.objectFieldOffset(classClass.getDeclaredField("fields"));
++            sFieldOffset = iFieldOffset;
++        } catch (NoSuchFieldException e) {
++            iFieldOffset = unsafe.objectFieldOffset(classClass.getDeclaredField("iFields"));
++            sFieldOffset = unsafe.objectFieldOffset(classClass.getDeclaredField("sFields"));
++            if (isMergedFields(iFieldOffset)) {
++                sFieldOffset = iFieldOffset;
++            }
++        }
++
++        return new long[]{
++                methodOffset,
++                classOffset,
++                artOffset,
++                methodsOffset,
++                iFieldOffset,
++                sFieldOffset,
++        };
++    }
++
++    private static long[] readOffsetDataRT(long artOffset, long methodsOffset, long iFieldOffset) throws ReflectiveOperationException {
++        Method mA = Helper.NeverCall.class.getDeclaredMethod("a");
++        Method mB = Helper.NeverCall.class.getDeclaredMethod("b");
++        mA.setAccessible(true);
++        mB.setAccessible(true);
++        MethodHandle mhA = MethodHandles.lookup().unreflect(mA);
++        MethodHandle mhB = MethodHandles.lookup().unreflect(mB);
++        long aAddr = unsafe.getLong(mhA, artOffset);
++        long bAddr = unsafe.getLong(mhB, artOffset);
++        long aMethods = unsafe.getLong(Helper.NeverCall.class, methodsOffset);
++        long artMethodSize = bAddr - aAddr;
++        if (BuildConfig.DEBUG) Log.v(TAG, artMethodSize + " " +
++                Long.toString(aAddr, 16) + ", " +
++                Long.toString(bAddr, 16) + ", " +
++                Long.toString(aMethods, 16));
++        long artMethodBias = aAddr - aMethods - artMethodSize;
++
++        Field fI = Helper.NeverCall.class.getDeclaredField("i");
++        Field fJ = Helper.NeverCall.class.getDeclaredField("j");
++        fI.setAccessible(true);
++        fJ.setAccessible(true);
++        MethodHandle mhI = MethodHandles.lookup().unreflectGetter(fI);
++        MethodHandle mhJ = MethodHandles.lookup().unreflectGetter(fJ);
++        long iAddr = unsafe.getLong(mhI, artOffset);
++        long jAddr = unsafe.getLong(mhJ, artOffset);
++        long iFields = unsafe.getLong(Helper.NeverCall.class, iFieldOffset);
++        long artFieldSize = jAddr - iAddr;
++        if (BuildConfig.DEBUG) Log.v(TAG, artFieldSize + " " +
++                Long.toString(iAddr, 16) + ", " +
++                Long.toString(jAddr, 16) + ", " +
++                Long.toString(iFields, 16));
++        long artFieldBias = iAddr - iFields;
++
++        return new long[]{
++                artMethodSize,
++                artMethodBias,
++                artFieldSize,
++                artFieldBias,
++        };
++    }
++
++    private static boolean isMergedFields(long fieldOffset) {
++        long fields = unsafe.getLong(Helper.NeverCall.class, fieldOffset);
++        return fields != 0 && unsafe.getInt(fields) == 4;
++    }
++
++    private static ClassLoader getFieldClassLoader(String path) {
++        synchronized (fieldClassLoaders) {
++            ClassLoader classLoader = fieldClassLoaders.get(path);
++            if (classLoader == null) {
++                classLoader = new CoreOjClassLoader(path, HiddenApiBypass.class.getClassLoader());
++                fieldClassLoaders.put(path, classLoader);
++            }
++            return classLoader;
++        }
++    }
++
++    private static void ensureFieldOffsets() throws ReflectiveOperationException {
++        if (fieldDeclaringClassOffset >= 0) return;
++        synchronized (HiddenApiBypass.class) {
++            if (fieldDeclaringClassOffset >= 0) return;
++            ClassLoader bootClassloader = new CoreOjClassLoader();
++            Class<?> fieldClass = bootClassloader.loadClass(Field.class.getName());
++            long declaringClassOffset = unsafe.objectFieldOffset(fieldClass.getDeclaredField("declaringClass"));
++            long typeOffset = unsafe.objectFieldOffset(fieldClass.getDeclaredField("type"));
++            fieldTypeOffset = typeOffset;
++            fieldDeclaringClassOffset = declaringClassOffset;
++        }
++    }
++
++    private static boolean isFieldHandleSupported(String sourceName, String targetName) {
++        try {
++            Field source = Helper.NeverCall.class.getDeclaredField(sourceName);
++            Field target = Helper.NeverCall.class.getDeclaredField(targetName);
++            source.setAccessible(true);
++            target.setAccessible(true);
++            MethodHandle handle = MethodHandles.lookup().unreflectGetter(source);
++            MethodHandle targetHandle = MethodHandles.lookup().unreflectGetter(target);
++            long sourceArtField = unsafe.getLong(handle, artOffset);
++            long targetArtField = unsafe.getLong(targetHandle, artOffset);
++            try {
++                unsafe.putLong(handle, artOffset, targetArtField);
++                Field reflected = MethodHandles.reflectAs(Field.class, handle);
++                return reflected.getDeclaringClass() == Helper.NeverCall.class
++                        && targetName.equals(reflected.getName());
++            } finally {
++                unsafe.putLong(handle, artOffset, sourceArtField);
++            }
++        } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
++            if (BuildConfig.DEBUG) Log.w(TAG, "MethodHandle field check failed", e);
++            return false;
++        }
++    }
++
++    /**
++     * create an instance of the given class {@code clazz} calling the restricted constructor with arguments {@code args}
++     *
++     * @param clazz    the class of the instance to new
++     * @param initargs arguments to call constructor
++     * @return the new instance
++     * @see Constructor#newInstance(Object...)
++     */
++    public static Object newInstance(Class<?> clazz, Object... initargs) throws NoSuchMethodException, IllegalAccessException, InvocationTargetException, InstantiationException {
++        Method stub = Helper.InvokeStub.class.getDeclaredMethod("invoke", Object[].class);
++        Constructor<?> ctor = Helper.InvokeStub.class.getDeclaredConstructor(Object[].class);
++        ctor.setAccessible(true);
++        long methods = unsafe.getLong(clazz, methodsOffset);
++        if (methods == 0) throw new NoSuchMethodException("Cannot find matching constructor");
++        int numMethods = unsafe.getInt(methods);
++        if (BuildConfig.DEBUG) Log.d(TAG, clazz + " has " + numMethods + " methods");
++        for (int i = 0; i < numMethods; i++) {
++            long method = methods + i * artMethodSize + artMethodBias;
++            unsafe.putLong(stub, methodOffset, method);
++            if (BuildConfig.DEBUG) Log.v(TAG, "got " + clazz.getTypeName() + "." + stub.getName() +
++                    "(" + Arrays.stream(stub.getParameterTypes()).map(Type::getTypeName).collect(Collectors.joining()) + ")");
++            if ("<init>".equals(stub.getName())) {
++                unsafe.putLong(ctor, methodOffset, method);
++                unsafe.putObject(ctor, classOffset, clazz);
++                Class<?>[] params = ctor.getParameterTypes();
++                if (Helper.checkArgsForInvokeMethod(params, initargs))
++                    return ctor.newInstance(initargs);
++            }
++        }
++        throw new NoSuchMethodException("Cannot find matching constructor");
++    }
++
++    /**
++     * invoke a restrict method named {@code methodName} of the given class {@code clazz} with this object {@code thiz} and arguments {@code args}
++     *
++     * @param clazz      the class call the method on (this parameter is required because this method cannot call inherit method)
++     * @param thiz       this object, which can be {@code null} if the target method is static
++     * @param methodName the method name
++     * @param args       arguments to call the method with name {@code methodName}
++     * @return the return value of the method
++     * @see Method#invoke(Object, Object...)
++     */
++    public static Object invoke(Class<?> clazz, Object thiz, String methodName, Object... args) throws NoSuchMethodException, InvocationTargetException, IllegalAccessException {
++        if (thiz != null && !clazz.isInstance(thiz)) {
++            throw new IllegalArgumentException("this object is not an instance of the given class");
++        }
++        Method stub = Helper.InvokeStub.class.getDeclaredMethod("invoke", Object[].class);
++        stub.setAccessible(true);
++        long methods = unsafe.getLong(clazz, methodsOffset);
++        if (methods == 0) throw new NoSuchMethodException("Cannot find matching method");
++        int numMethods = unsafe.getInt(methods);
++        if (BuildConfig.DEBUG) Log.d(TAG, clazz + " has " + numMethods + " methods");
++        for (int i = 0; i < numMethods; i++) {
++            long method = methods + i * artMethodSize + artMethodBias;
++            unsafe.putLong(stub, methodOffset, method);
++            if (BuildConfig.DEBUG) Log.v(TAG, "got " + clazz.getTypeName() + "." + stub.getName() +
++                    "(" + Arrays.stream(stub.getParameterTypes()).map(Type::getTypeName).collect(Collectors.joining()) + ")");
++            if (methodName.equals(stub.getName())) {
++                Class<?>[] params = stub.getParameterTypes();
++                if (Helper.checkArgsForInvokeMethod(params, args))
++                    return stub.invoke(thiz, args);
++            }
++        }
++        throw new NoSuchMethodException("Cannot find matching method");
++    }
++
++    /**
++     * get declared methods of given class without hidden api restriction
++     *
++     * @param clazz the class to fetch declared methods (including constructors with name `&lt;init&gt;`)
++     * @return list of declared methods of {@code clazz}
++     */
++    public static List<Executable> getDeclaredMethods(Class<?> clazz) {
++        if (clazz.isPrimitive() || clazz.isArray()) return List.of();
++        MethodHandle mh;
++        try {
++            Method mA = Helper.NeverCall.class.getDeclaredMethod("a");
++            mA.setAccessible(true);
++            mh = MethodHandles.lookup().unreflect(mA);
++        } catch (NoSuchMethodException | IllegalAccessException e) {
++            return List.of();
++        }
++        long methods = unsafe.getLong(clazz, methodsOffset);
++        if (methods == 0) return List.of();
++        int numMethods = unsafe.getInt(methods);
++        if (BuildConfig.DEBUG) Log.d(TAG, clazz + " has " + numMethods + " methods");
++        List<Executable> list = new ArrayList<>(numMethods);
++        for (int i = 0; i < numMethods; i++) {
++            long method = methods + i * artMethodSize + artMethodBias;
++            unsafe.putLong(mh, artOffset, method);
++            Executable member = MethodHandles.reflectAs(Executable.class, mh);
++            if (BuildConfig.DEBUG)
++                Log.v(TAG, "got " + clazz.getTypeName() + "." + member.getName() +
++                        "(" + Arrays.stream(member.getParameterTypes()).map(Type::getTypeName).collect(Collectors.joining()) + ")");
++            list.add(member);
++        }
++        return list;
++    }
++
++    /**
++     * get a restrict method named {@code methodName} of the given class {@code clazz} with argument types {@code parameterTypes}
++     *
++     * @param clazz          the class where the expected method declares
++     * @param methodName     the expected method's name
++     * @param parameterTypes argument types of the expected method with name {@code methodName}
++     * @return the found method
++     * @throws NoSuchMethodException when no method matches the given parameters
++     * @see Class#getDeclaredMethod(String, Class[])
++     */
++    public static Method getDeclaredMethod(Class<?> clazz, String methodName, Class<?>... parameterTypes) throws NoSuchMethodException {
++        List<Executable> methods = getDeclaredMethods(clazz);
++        allMethods:
++        for (Executable method : methods) {
++            if (!method.getName().equals(methodName)) continue;
++            if (!(method instanceof Method)) continue;
++            Class<?>[] expectedTypes = method.getParameterTypes();
++            if (expectedTypes.length != parameterTypes.length) continue;
++            for (int i = 0; i < parameterTypes.length; ++i) {
++                if (parameterTypes[i] != expectedTypes[i]) continue allMethods;
++            }
++            return (Method) method;
++        }
++        throw new NoSuchMethodException("Cannot find matching method");
++    }
++
++    /**
++     * get a restrict constructor of the given class {@code clazz} with argument types {@code parameterTypes}
++     *
++     * @param clazz          the class where the expected constructor declares
++     * @param parameterTypes argument types of the expected constructor
++     * @return the found constructor
++     * @throws NoSuchMethodException when no constructor matches the given parameters
++     * @see Class#getDeclaredConstructor(Class[])
++     */
++    public static Constructor<?> getDeclaredConstructor(Class<?> clazz, Class<?>... parameterTypes) throws NoSuchMethodException {
++        List<Executable> methods = getDeclaredMethods(clazz);
++        allMethods:
++        for (Executable method : methods) {
++            if (!(method instanceof Constructor)) continue;
++            Class<?>[] expectedTypes = method.getParameterTypes();
++            if (expectedTypes.length != parameterTypes.length) continue;
++            for (int i = 0; i < parameterTypes.length; ++i) {
++                if (parameterTypes[i] != expectedTypes[i]) continue allMethods;
++            }
++            return (Constructor<?>) method;
++        }
++        throw new NoSuchMethodException("Cannot find matching constructor");
++    }
++
++
++    /**
++     * get declared non-static fields of given class without hidden api restriction
++     *
++     * @param clazz the class to fetch declared methods
++     * @return list of declared non-static fields of {@code clazz}
++     */
++    public static List<Field> getInstanceFields(Class<?> clazz) {
++        if (clazz.isPrimitive() || clazz.isArray()) return List.of();
++        if (!instanceFieldHandleSupported) return getFieldsFromClassLoader(clazz, false);
++        return getFieldsFromMethodHandle(clazz, false);
++    }
++
++    private static List<Field> getFieldsFromMethodHandle(Class<?> clazz, boolean wantStatic) {
++        MethodHandle mh;
++        try {
++            Field stub = Helper.NeverCall.class.getDeclaredField(wantStatic ? "s" : "i");
++            stub.setAccessible(true);
++            mh = MethodHandles.lookup().unreflectGetter(stub);
++        } catch (IllegalAccessException | NoSuchFieldException e) {
++            return List.of();
++        }
++        long fields = unsafe.getLong(clazz, wantStatic ? sFieldOffset : iFieldOffset);
++        if (fields == 0) return List.of();
++        int numFields = unsafe.getInt(fields);
++        if (BuildConfig.DEBUG) Log.d(TAG, clazz + " has " + numFields + " fields");
++        List<Field> list = new ArrayList<>(numFields);
++        for (int i = 0; i < numFields; i++) {
++            long field = fields + i * artFieldSize + artFieldBias;
++            unsafe.putLong(mh, artOffset, field);
++            Field member = MethodHandles.reflectAs(Field.class, mh);
++            if (BuildConfig.DEBUG)
++                Log.v(TAG, "got " + member.getType() + " " + clazz.getTypeName() + "." + member.getName());
++            if (Modifier.isStatic(member.getModifiers()) == wantStatic)
++                list.add(member);
++        }
++        return list;
++    }
++
++    private static List<Field> getFieldsFromClassLoader(Class<?> clazz, boolean wantStatic) {
++        try {
++            ensureFieldOffsets();
++            Class<?> clonedClass = loadCloneClass(clazz);
++            Field[] fields = clonedClass.getDeclaredFields();
++            List<Field> list = new ArrayList<>(fields.length);
++            for (Field field : fields) {
++                unsafe.putObject(field, fieldDeclaringClassOffset, clazz);
++                if (unsafe.getObject(field, fieldTypeOffset) == clonedClass) {
++                    unsafe.putObject(field, fieldTypeOffset, clazz);
++                }
++                if (Modifier.isStatic(field.getModifiers()) == wantStatic) {
++                    list.add(field);
++                }
++            }
++            return list;
++        } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
++            if (BuildConfig.DEBUG) Log.w(TAG, "Failed to materialize fields with classloader", e);
++            return List.of();
++        }
++    }
++
++    private static Class<?> loadCloneClass(Class<?> clazz) throws ClassNotFoundException {
++        String className = clazz.getName();
++        for (String path : getFieldClassLoaderPaths()) {
++            try {
++                Class<?> clonedClass = getFieldClassLoader(path).loadClass(className);
++                if (clonedClass != clazz) return clonedClass;
++            } catch (ClassNotFoundException ignored) {
++            }
++        }
++        throw new ClassNotFoundException(className);
++    }
++
++    private static List<String> getFieldClassLoaderPaths() {
++        String bootClassPath = CoreOjClassLoader.getBootClassPath();
++        ArrayList<String> paths = new ArrayList<>();
++        addFieldClassLoaderPath(paths, bootClassPath, "/system/framework/framework.jar");
++        for (String path : bootClassPath.split(":")) {
++            addFieldClassLoaderPath(paths, bootClassPath, path);
++        }
++        return paths;
++    }
++
++    private static void addFieldClassLoaderPath(ArrayList<String> paths, String bootClassPath, String path) {
++        if (path.isEmpty() || paths.contains(path)) return;
++        if (bootClassPath.equals(path)
++                || bootClassPath.startsWith(path + ":")
++                || bootClassPath.endsWith(":" + path)
++                || bootClassPath.contains(":" + path + ":")) {
++            paths.add(path);
++        }
++    }
++
++    /**
++     * get declared static fields of given class without hidden api restriction
++     *
++     * @param clazz the class to fetch declared methods
++     * @return list of declared static fields of {@code clazz}
++     */
++    public static List<Field> getStaticFields(Class<?> clazz) {
++        if (clazz.isPrimitive() || clazz.isArray()) return List.of();
++        if (!staticFieldHandleSupported) return getFieldsFromClassLoader(clazz, true);
++        return getFieldsFromMethodHandle(clazz, true);
++    }
++
++    /**
++     * Sets the list of exemptions from hidden API access enforcement.
++     *
++     * @param signaturePrefixes A list of class signature prefixes. Each item in the list is a prefix match on the type
++     *                          signature of a blacklisted API. All matching APIs are treated as if they were on
++     *                          the whitelist: access permitted, and no logging..
++     * @return whether the operation is successful
++     */
++    public static boolean setHiddenApiExemptions(String... signaturePrefixes) {
++        try {
++            Object runtime = invoke(VMRuntime.class, null, "getRuntime");
++            invoke(VMRuntime.class, runtime, "setHiddenApiExemptions", (Object) signaturePrefixes);
++            return true;
++        } catch (ReflectiveOperationException e) {
++            Log.w(TAG, "setHiddenApiExemptions", e);
++            return false;
++        }
++    }
++
++    /**
++     * Adds the list of exemptions from hidden API access enforcement.
++     *
++     * @param signaturePrefixes A list of class signature prefixes. Each item in the list is a prefix match on the type
++     *                          signature of a blacklisted API. All matching APIs are treated as if they were on
++     *                          the whitelist: access permitted, and no logging..
++     * @return whether the operation is successful
++     */
++    public static boolean addHiddenApiExemptions(String... signaturePrefixes) {
++        Helper.signaturePrefixes.addAll(Arrays.asList(signaturePrefixes));
++        String[] strings = new String[Helper.signaturePrefixes.size()];
++        Helper.signaturePrefixes.toArray(strings);
++        return setHiddenApiExemptions(strings);
++    }
++
++    /**
++     * Clear the list of exemptions from hidden API access enforcement.
++     * Android runtime will cache access flags, so if a hidden API has been accessed unrestrictedly,
++     * running this method will not restore the restriction on it.
++     *
++     * @return whether the operation is successful
++     */
++    public static boolean clearHiddenApiExemptions() {
++        Helper.signaturePrefixes.clear();
++        return setHiddenApiExemptions();
++    }
++}
+diff --git a/android-app/src/org/lsposed/hiddenapibypass/library/BuildConfig.java b/android-app/src/org/lsposed/hiddenapibypass/library/BuildConfig.java
+new file mode 100644
+index 0000000..135719d
+--- /dev/null
++++ b/android-app/src/org/lsposed/hiddenapibypass/library/BuildConfig.java
+@@ -0,0 +1,10 @@
++// Stub for the Gradle-generated org.lsposed.hiddenapibypass.library.BuildConfig
++// that upstream's build produces. Only DEBUG is used (log guards), and this
++// test build never enables it.
++package org.lsposed.hiddenapibypass.library;
++
++public final class BuildConfig {
++    public static final boolean DEBUG = false;
++
++    private BuildConfig() {}
++}
+diff --git a/android-app/stub-src/README.md b/android-app/stub-src/README.md
+new file mode 100644
+index 0000000..cb3ef57
+--- /dev/null
++++ b/android-app/stub-src/README.md
+@@ -0,0 +1,24 @@
++# android-app/stub-src — compile-only stubs for hidden platform classes
++
++This directory holds compile-time-only stub sources for platform classes
++that the vendored HiddenApiBypass library references but that are not in
++`android.jar`:
++
++- `dalvik/system/VMRuntime.java` — hidden class, not in the SDK stubs.
++  Upstream (LSPosed/AndroidHiddenApiBypass, `stub/`) ships it as package
++  `stub.dalvik.system` and rewrites the reference to `dalvik.system` with
++  ASM bytecode remapping at packaging time. This build has no such step, so
++  the stub lives directly under its real package name here.
++- `sun.misc.Unsafe` needs **no** stub: the real JDK class is on javac's
++  default classpath for the `-source 17 -target 17` app compilation.
++
++Rules:
++
++1. These files are compiled ONLY into a throwaway directory that is added
++   to the app javac `-classpath` (see `compile-java.ps1` and
++   `compile-check.sh`). They are NEVER copied into the APK's classes
++   directory and NEVER packaged into `classes.dex`.
++2. At runtime the real boot-classpath classes are used (parent-first class
++   loading); the stub method bodies (which throw) must never execute.
++3. If a stub is missing or wrong, the app compilation fails loudly at the
++   `HiddenApiBypass` reference — it cannot silently produce a broken APK.
+diff --git a/android-app/stub-src/dalvik/system/VMRuntime.java b/android-app/stub-src/dalvik/system/VMRuntime.java
+new file mode 100644
+index 0000000..63eb64f
+--- /dev/null
++++ b/android-app/stub-src/dalvik/system/VMRuntime.java
+@@ -0,0 +1,17 @@
++// Compile-only stub for the hidden platform class dalvik.system.VMRuntime.
++// Upstream (LSPosed/AndroidHiddenApiBypass, stub/) ships this as package
++// stub.dalvik.system and rewrites the reference to dalvik.system at packaging
++// time with ASM remapping. This build has no such step, so the stub lives
++// directly under its real package name here -- but it is compiled ONLY into
++// a throwaway classpath directory (see compile-java.ps1) and is NEVER
++// packaged into the APK: at runtime the real boot-classpath VMRuntime is
++// used. Method bodies are stubs and must never execute.
++package dalvik.system;
++
++@SuppressWarnings("unused")
++public class VMRuntime {
++    public static VMRuntime getRuntime() {
++        throw new IllegalArgumentException("stub");
++    }
++    public native void setHiddenApiExemptions(String[] signaturePrefixes);
++}
+diff --git a/tools/windows-reassessment/android-owner/AvfOwnerBridge.java b/tools/windows-reassessment/android-owner/AvfOwnerBridge.java
+index 05e0990..d9ee561 100644
+--- a/tools/windows-reassessment/android-owner/AvfOwnerBridge.java
++++ b/tools/windows-reassessment/android-owner/AvfOwnerBridge.java
+@@ -19,6 +19,38 @@ public final class AvfOwnerBridge {
+     private static Object call(Object o,String name)throws Exception {
+         return o.getClass().getMethod(name).invoke(o);
+     }
++    // Android 17 compat (see AvfBuilderCompat in the main app): the no-arg AVF
++    // Builder() constructor is not visible via getConstructor() on at least the
++    // vivo OriginOS 7 / API 37 build. Try public, then declared, then any
++    // declared constructor whose parameters can be satisfied.
++    private static Object newAvfBuilder(Class<?> builderClass, Context context) throws Exception {
++        if (context != null) {
++            try { return builderClass.getConstructor(Context.class).newInstance(context); }
++            catch (NoSuchMethodException ignored) {}
++            try {
++                Constructor<?> c = builderClass.getDeclaredConstructor(Context.class);
++                c.setAccessible(true);
++                return c.newInstance(context);
++            } catch (NoSuchMethodException ignored) {}
++        }
++        try { return builderClass.getConstructor().newInstance(); }
++        catch (NoSuchMethodException ignored) {}
++        try {
++            Constructor<?> c = builderClass.getDeclaredConstructor();
++            c.setAccessible(true);
++            return c.newInstance();
++        } catch (NoSuchMethodException ignored) {}
++        for (Constructor<?> c : builderClass.getDeclaredConstructors()) {
++            Class<?>[] p = c.getParameterTypes();
++            if (p.length == 0) { c.setAccessible(true); return c.newInstance(); }
++            if (p.length == 1 && context != null && p[0].isAssignableFrom(Context.class)) {
++                c.setAccessible(true);
++                return c.newInstance(context);
++            }
++        }
++        throw new NoSuchMethodException("No usable constructor for " + builderClass.getName()
++                + "; declared: " + java.util.Arrays.toString(builderClass.getDeclaredConstructors()));
++    }
+     private static String sha(File f)throws Exception {
+         MessageDigest h=MessageDigest.getInstance("SHA-256");
+         try(InputStream in=new FileInputStream(f)){byte[] b=new byte[1048576];int n;while((n=in.read(b))!=-1)h.update(b,0,n);}
+@@ -69,14 +101,14 @@ public final class AvfOwnerBridge {
+         Context context=systemContext.createPackageContext("com.android.shell",0);
+         if(context.getApplicationInfo().uid!=android.os.Process.myUid())throw new SecurityException("Context must match actual owner UID");
+         Class<?> custom=Class.forName("android.system.virtualmachine.VirtualMachineCustomImageConfig");
+-        Object cb=Class.forName(custom.getName()+"$Builder").getConstructor().newInstance();
++        Object cb=newAvfBuilder(Class.forName(custom.getName()+"$Builder"), null);
+         call(cb,"setName",String.class,"VmRun");call(cb,"setOsName",String.class,"");
+         call(cb,"setKernelPath",String.class,kernel.getAbsolutePath());
+-        call(cb,"useNetwork",boolean.class,false);call(cb,"useAutoMemoryBalloon",boolean.class,true);
++        call(cb,"useNetwork",boolean.class,true);call(cb,"useAutoMemoryBalloon",boolean.class,true);
+         Class<?> dc=Class.forName(custom.getName()+"$Disk");
+         call(cb,"addDisk",dc,dc.getMethod("RWDisk",String.class).invoke(null,disk.getAbsolutePath()));
+         Object ci=call(cb,"build");Class<?> config=Class.forName("android.system.virtualmachine.VirtualMachineConfig");
+-        Object builder=Class.forName(config.getName()+"$Builder").getConstructor(Context.class).newInstance(context);
++        Object builder=newAvfBuilder(Class.forName(config.getName()+"$Builder"), context);
+         call(builder,"setProtectedVm",boolean.class,false);call(builder,"setMemoryBytes",long.class,4294967296L);
+         call(builder,"setCpuTopology",int.class,config.getField("CPU_TOPOLOGY_ONE_CPU").getInt(null));
+         call(builder,"setConsoleInputDevice",String.class,"ttyS0");call(builder,"setCustomImageConfig",custom,ci);
+diff --git a/tools/windows-reassessment/android-owner/WindowsDiagnosticActivity.java b/tools/windows-reassessment/android-owner/WindowsDiagnosticActivity.java
+index 0b21678..6dad038 100644
+--- a/tools/windows-reassessment/android-owner/WindowsDiagnosticActivity.java
++++ b/tools/windows-reassessment/android-owner/WindowsDiagnosticActivity.java
+@@ -224,6 +224,38 @@ public final class WindowsDiagnosticActivity extends Activity {
+         return o.getClass().getMethod(n,t).invoke(o,arg);
+     }
+     private static Object call(Object o,String n)throws Exception{return o.getClass().getMethod(n).invoke(o);}
++    // Android 17 compat (see AvfBuilderCompat in the main app): the no-arg AVF
++    // Builder() constructor is not visible via getConstructor() on at least the
++    // vivo OriginOS 7 / API 37 build. Try public, then declared, then any
++    // declared constructor whose parameters can be satisfied.
++    private static Object newAvfBuilder(Class<?> builderClass, Context context) throws Exception {
++        if (context != null) {
++            try { return builderClass.getConstructor(Context.class).newInstance(context); }
++            catch (NoSuchMethodException ignored) {}
++            try {
++                java.lang.reflect.Constructor<?> c = builderClass.getDeclaredConstructor(Context.class);
++                c.setAccessible(true);
++                return c.newInstance(context);
++            } catch (NoSuchMethodException ignored) {}
++        }
++        try { return builderClass.getConstructor().newInstance(); }
++        catch (NoSuchMethodException ignored) {}
++        try {
++            java.lang.reflect.Constructor<?> c = builderClass.getDeclaredConstructor();
++            c.setAccessible(true);
++            return c.newInstance();
++        } catch (NoSuchMethodException ignored) {}
++        for (java.lang.reflect.Constructor<?> c : builderClass.getDeclaredConstructors()) {
++            Class<?>[] p = c.getParameterTypes();
++            if (p.length == 0) { c.setAccessible(true); return c.newInstance(); }
++            if (p.length == 1 && context != null && p[0].isAssignableFrom(Context.class)) {
++                c.setAccessible(true);
++                return c.newInstance(context);
++            }
++        }
++        throw new NoSuchMethodException("No usable constructor for " + builderClass.getName()
++                + "; declared: " + java.util.Arrays.toString(builderClass.getDeclaredConstructors()));
++    }
+     private void hideSystemBars() {
+         getWindow().setDecorFitsSystemWindows(false);
+         android.view.WindowInsetsController controller=getWindow().getInsetsController();
+@@ -408,7 +440,7 @@ public final class WindowsDiagnosticActivity extends Activity {
+                 note("KD_AUTHENTICATED");
+                 host.getOutputStream().write("UAVF_WINDOWS_OWNER_OK\n".getBytes(StandardCharsets.US_ASCII));host.getOutputStream().flush();host.setSoTimeout(0);
+                 Class<?> custom=Class.forName("android.system.virtualmachine.VirtualMachineCustomImageConfig");
+-                Object cb=Class.forName(custom.getName()+"$Builder").getConstructor().newInstance();
++                Object cb=newAvfBuilder(Class.forName(custom.getName()+"$Builder"), null);
+                 boolean parity=getIntent().getBooleanExtra("shell_parity",false);
+                 call(cb,"setName",String.class,NAME);call(cb,"setOsName",String.class,parity?"":"uavf-windows-isolated");
+                 call(cb,"setKernelPath",String.class,kernel.getAbsolutePath());
+@@ -418,7 +450,7 @@ public final class WindowsDiagnosticActivity extends Activity {
+                 call(cb,"addDisk",dc,dc.getMethod("RWDisk",String.class).invoke(null,disk.getAbsolutePath()));
+                 Object ci=call(cb,"build");
+                 Class<?> config=Class.forName("android.system.virtualmachine.VirtualMachineConfig");
+-                Object builder=Class.forName(config.getName()+"$Builder").getConstructor(Context.class).newInstance(this);
++                Object builder=newAvfBuilder(Class.forName(config.getName()+"$Builder"), this);
+                 call(builder,"setProtectedVm",boolean.class,false);call(builder,"setMemoryBytes",long.class,4294967296L);
+                 call(builder,"setCpuTopology",int.class,config.getField("CPU_TOPOLOGY_ONE_CPU").getInt(null));
+                 call(builder,"setDebugLevel",int.class,1);call(builder,"setConsoleInputDevice",String.class,"ttyS0");
+diff --git a/tools/release/assemble-release-base.py b/tools/release/assemble-release-base.py
+--- a/tools/release/assemble-release-base.py
++++ b/tools/release/assemble-release-base.py
+@@ -184,7 +184,20 @@
+         if entry.filename=='assets/windows-setup/guided.delta':
+             continue
+         if entry.filename in replaced or entry.filename in product_ui or entry.filename in mavk_entries or entry.filename in windows_entries or entry.filename.startswith(('META-INF/','res/','assets/legal/')) or entry.filename=='classes.dex':continue
+-        data=original.read(entry.filename);result.writestr(entry,data)
++        data=original.read(entry.filename)
++        # A17 fix: the inherited BASE.CMD registers the display broker with a
++        # malformed ImagePath (leading "\SystemRoot\" missing the % signs).
++        # Correct that one byte sequence so a fresh Windows install registers
++        # a working service; no offline registry hive edit is needed.
++        if entry.filename=='assets/windows-setup/BASE.CMD':
++            bad=b'\\SystemRoot\\System32\\uavf-display-broker.exe'
++            good=b'%SystemRoot%\\System32\\uavf-display-broker.exe'
++            if bad in data:
++                print('A17-corrected BASE.CMD display broker ImagePath')
++                data=data.replace(bad,good)
++            else:
++                print('WARNING: expected malformed broker ImagePath not found in BASE.CMD')
++        result.writestr(entry,data)
+         preserved.append({'path':entry.filename,'sha256':hashlib.sha256(data).hexdigest().upper()})
+     for entry in resource.infolist():result.writestr(entry,resource.read(entry.filename))
+     for name,path in product_ui.items():result.writestr(name,path.read_bytes(),compress_type=zipfile.ZIP_DEFLATED)
+diff --git a/android-app/src/com/example/winavf/VirtualKeyPanel.java b/android-app/src/com/example/winavf/VirtualKeyPanel.java
+new file mode 100644
+--- /dev/null
++++ b/android-app/src/com/example/winavf/VirtualKeyPanel.java
+@@ -0,0 +1,184 @@
++// SPDX-License-Identifier: LicenseRef-UAVF-1.0
++package com.example.winavf;
++
++import android.app.Activity;
++import android.graphics.Typeface;
++import android.graphics.drawable.GradientDrawable;
++import android.view.Gravity;
++import android.view.View;
++import android.view.ViewGroup;
++import android.widget.FrameLayout;
++import android.widget.LinearLayout;
++import android.widget.TextView;
++
++import com.example.winavf.input.GuestInput;
++import com.example.winavf.ui.ProductFont;
++
++import java.util.LinkedHashMap;
++import java.util.Map;
++
++/**
++ * On-screen virtual keyboard for guests whose touch input is unavailable.
++ * Emits the same UIN1 key packets as the physical keyboard path, using X11
++ * keysyms that the Windows broker (winpe-input.h virtual_key) maps to VK codes.
++ *
++ * Modifier keys (Ctrl/Alt/Shift/Win) are sticky: tap to latch, tap again to
++ * release. While a modifier is latched, tapping any other key sends the
++ * modifier down -> key down/up -> modifier up, enabling Win+R, Ctrl+Alt+Del,
++ * Alt+Tab, etc.
++ */
++final class VirtualKeyPanel {
++    interface Sink { void send(int kind, int state, int first, int second); }
++
++    // X11 keysyms, identical to GuestKeyboard.keysym() and winpe-input.h.
++    private static final int ESC = 0xff1b, TAB = 0xff09, ENTER = 0xff0d;
++    private static final int BACK = 0xff08, DELETE = 0xffff;
++    private static final int HOME = 0xff50, END = 0xff57, PGUP = 0xff55, PGDN = 0xff56;
++    private static final int LEFT = 0xff51, UP = 0xff52, RIGHT = 0xff53, DOWN = 0xff54;
++    private static final int CTRL = 0xffe3, ALT = 0xffe9, SHIFT = 0xffe1, WIN = 0xffeb;
++
++    private final Activity activity;
++    private final Sink sink;
++    private final FrameLayout container;
++    private final LinearLayout panel;
++    private final Map<Integer, Boolean> latched = new LinkedHashMap<>();
++    private final Map<Integer, TextView> modifierViews = new LinkedHashMap<>();
++    private Typeface font;
++
++    VirtualKeyPanel(Activity activity, FrameLayout page, Sink sink) {
++        this.activity = activity;
++        this.sink = sink;
++        this.font = ProductFont.load(activity);
++
++        container = new FrameLayout(activity);
++        container.setVisibility(View.GONE);
++        container.setClipChildren(false);
++
++        panel = new LinearLayout(activity);
++        panel.setOrientation(LinearLayout.VERTICAL);
++        panel.setElevation(dp(18));
++        panel.setBackground(card());
++        panel.setPadding(dp(10), dp(8), dp(10), dp(8));
++        panel.setClickable(true);
++
++        FrameLayout.LayoutParams cp = new FrameLayout.LayoutParams(
++                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
++                Gravity.TOP | Gravity.END);
++        cp.setMargins(0, dp(112), dp(12), 0);
++        container.addView(panel, cp);
++
++        // Row 1: control keys
++        panel.addView(row(
++                new KeyDef(ESC, "Esc"), new KeyDef(TAB, "Tab"), new KeyDef(BACK, "⌫"),
++                new KeyDef(DELETE, "Del"), new KeyDef(HOME, "Home"), new KeyDef(END, "End")));
++        // Row 2: sticky modifiers
++        panel.addView(row(
++                new KeyDef(CTRL, "Ctrl"), new KeyDef(ALT, "Alt"),
++                new KeyDef(SHIFT, "Shift"), new KeyDef(WIN, "Win")));
++        // Row 3: navigation cluster (arrows + PgUp/PgDn + Enter)
++        panel.addView(row(
++                new KeyDef(PGUP, "PgUp"), new KeyDef(UP, "↑"), new KeyDef(PGDN, "PgDn"),
++                new KeyDef(LEFT, "←"), new KeyDef(DOWN, "↓"), new KeyDef(RIGHT, "→"),
++                new KeyDef(ENTER, "Enter")));
++        // Row 4: hint
++        TextView hint = new TextView(activity);
++        hint.setText("Sticky: tap Ctrl/Alt/Shift/Win once, then a key");
++        hint.setTextSize(11f);
++        hint.setTextColor(0xff9fb3c8);
++        hint.setGravity(Gravity.CENTER);
++        hint.setPadding(0, dp(4), 0, 0);
++        panel.addView(hint);
++
++        page.addView(container, new FrameLayout.LayoutParams(
++                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
++    }
++
++    private record KeyDef(int sym, String label) {}
++
++    private LinearLayout row(KeyDef... keys) {
++        LinearLayout r = new LinearLayout(activity);
++        r.setOrientation(LinearLayout.HORIZONTAL);
++        r.setGravity(Gravity.CENTER_VERTICAL);
++        for (KeyDef k : keys) r.addView(key(k.sym(), k.label()));
++        return r;
++    }
++
++    private TextView key(int sym, String label) {
++        TextView v = new TextView(activity);
++        v.setText(label);
++        v.setTextSize(13f);
++        v.setTextColor(0xfff2f7fc);
++        v.setTypeface(font, Typeface.BOLD);
++        v.setGravity(Gravity.CENTER);
++        v.setBackground(keyBg(false));
++        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(46), dp(40));
++        lp.setMargins(dp(3), dp(3), dp(3), dp(3));
++        v.setLayoutParams(lp);
++        v.setClickable(true);
++        v.setFocusable(false);
++        boolean isMod = sym == CTRL || sym == ALT || sym == SHIFT || sym == WIN;
++        if (isMod) modifierViews.put(sym, v);
++        final int s = sym;
++        v.setOnClickListener(view -> {
++            if (isMod) toggleModifier(s, v);
++            else tap(s);
++        });
++        return v;
++    }
++
++    private void toggleModifier(int sym, TextView v) {
++        boolean on = !Boolean.TRUE.equals(latched.get(sym));
++        if (on) {
++            latched.put(sym, true);
++            sink.send(GuestInput.KEY, 1, sym, 0);
++            v.setBackground(keyBg(true));
++        } else {
++            latched.remove(sym);
++            sink.send(GuestInput.KEY, 0, sym, 0);
++            v.setBackground(keyBg(false));
++        }
++    }
++
++    private void tap(int sym) {
++        sink.send(GuestInput.KEY, 1, sym, 0);
++        sink.send(GuestInput.KEY, 0, sym, 0);
++    }
++
++    /** Release any latched modifiers, e.g. when the panel is hidden. */
++    void releaseAll() {
++        for (int sym : latched.keySet()) sink.send(GuestInput.KEY, 0, sym, 0);
++        latched.clear();
++        for (TextView v : modifierViews.values()) v.setBackground(keyBg(false));
++    }
++
++    boolean isShowing() { return container.getVisibility() == View.VISIBLE; }
++
++    void show() { container.setVisibility(View.VISIBLE); }
++
++    void hide() {
++        releaseAll();
++        container.setVisibility(View.GONE);
++    }
++
++    void toggle() { if (isShowing()) hide(); else show(); }
++
++    private GradientDrawable card() {
++        GradientDrawable d = new GradientDrawable();
++        d.setColor(0xf0141b26);
++        d.setCornerRadius(dp(14));
++        d.setStroke(dp(1), 0xcc33465e);
++        return d;
++    }
++
++    private GradientDrawable keyBg(boolean active) {
++        GradientDrawable d = new GradientDrawable();
++        d.setColor(active ? 0xff3f7fd6 : 0xff243444);
++        d.setCornerRadius(dp(8));
++        d.setStroke(dp(1), active ? 0xff8fc0ff : 0xcc41566d);
++        return d;
++    }
++
++    private int dp(int size) {
++        return Math.round(size * activity.getResources().getDisplayMetrics().density);
++    }
++}
+
+diff --git a/android-app/src/com/example/winavf/FrameSurfaceView.java b/android-app/src/com/example/winavf/FrameSurfaceView.java
+index c87b4e2..5b0d614 100644
+--- a/android-app/src/com/example/winavf/FrameSurfaceView.java
++++ b/android-app/src/com/example/winavf/FrameSurfaceView.java
+@@ -7,6 +7,7 @@ import android.content.Context;
+ import android.graphics.Bitmap;
+ import android.graphics.Canvas;
+ import android.graphics.Color;
++import android.view.InputDevice;
+ import android.view.View;
+ import android.view.MotionEvent;
+ 
+@@ -34,6 +35,23 @@ final class FrameSurfaceView extends View {
+     private int[] argb;
+     private InputListener inputListener;
+     private boolean captureRequested;
++    private boolean touchpadMode;
++
++    // Touchpad gesture state. All gestures feed the existing InputListener
++    // callbacks, so no guest/broker protocol change is needed.
++    private static final float TOUCHPAD_SENSITIVITY = 1.5f;
++    private static final int TAP_SLOP_DP = 12;
++    private static final int TAP_TIMEOUT_MS = 350;
++    private static final int SCROLL_STEP_DP = 28;
++    private int tpPhase;               // 0 idle, 1 one finger, 2 two fingers
++    private int tpPrimaryId = -1;
++    private float tpLastX, tpLastY;
++    private float tpStartX, tpStartY;
++    private long tpDownTime;
++    private boolean tpMoved;
++    private float tpCenterY;
++    private int tpScrollRemainder;
++    private boolean tpScrolled;
+     private int capturedButtons;
+     private long preparedFrames;
+     private long drawnFrames;
+@@ -180,8 +198,119 @@ final class FrameSurfaceView extends View {
+         }
+     }
+ 
++    /** Enables relative-delta touchpad input; physical mouse paths are unaffected. */
++    void setTouchpadMode(boolean enabled) {
++        touchpadMode = enabled;
++        resetTouchpadGesture();
++    }
++
++    boolean isTouchpadMode() { return touchpadMode; }
++
++    private void resetTouchpadGesture() {
++        tpPhase = 0;
++        tpPrimaryId = -1;
++        tpMoved = false;
++        tpScrolled = false;
++        tpScrollRemainder = 0;
++    }
++
++    private int touchpadDp(float value) {
++        return Math.round(value * getResources().getDisplayMetrics().density);
++    }
++
++    private boolean onTouchpadEvent(MotionEvent event) {
++        int action = event.getActionMasked();
++        if (action == MotionEvent.ACTION_DOWN) {
++            tpPhase = 1;
++            tpPrimaryId = event.getPointerId(0);
++            tpLastX = tpStartX = event.getX(0);
++            tpLastY = tpStartY = event.getY(0);
++            tpDownTime = event.getEventTime();
++            tpMoved = false;
++            tpScrolled = false;
++            tpScrollRemainder = 0;
++            return true;
++        }
++        if (action == MotionEvent.ACTION_POINTER_DOWN) {
++            if (tpPhase == 1 && event.getPointerCount() >= 2) {
++                tpPhase = 2;
++                tpCenterY = (event.getY(0) + event.getY(1)) / 2f;
++                tpScrolled = false;
++                tpScrollRemainder = 0;
++            }
++            return true;
++        }
++        if (action == MotionEvent.ACTION_MOVE) {
++            if (tpPhase == 1) {
++                int index = event.findPointerIndex(tpPrimaryId);
++                if (index < 0) return true;
++                float x = event.getX(index), y = event.getY(index);
++                int dx = Math.round((x - tpLastX) * TOUCHPAD_SENSITIVITY);
++                int dy = Math.round((y - tpLastY) * TOUCHPAD_SENSITIVITY);
++                if (dx != 0 || dy != 0) {
++                    inputListener.onRelativePointer(dx, dy);
++                    if (Math.hypot(x - tpStartX, y - tpStartY) > touchpadDp(TAP_SLOP_DP))
++                        tpMoved = true;
++                }
++                tpLastX = x;
++                tpLastY = y;
++            } else if (tpPhase == 2 && event.getPointerCount() >= 2) {
++                float centerY = (event.getY(0) + event.getY(1)) / 2f;
++                tpScrollRemainder += Math.round(centerY - tpCenterY);
++                int step = touchpadDp(SCROLL_STEP_DP);
++                int notches = tpScrollRemainder / step;
++                if (notches != 0) {
++                    // Natural scrolling: fingers up => content up => positive AXIS_VSCROLL.
++                    inputListener.onScroll(0, -notches);
++                    tpScrollRemainder -= notches * step;
++                    tpScrolled = true;
++                }
++                tpCenterY = centerY;
++            }
++            return true;
++        }
++        if (action == MotionEvent.ACTION_POINTER_UP) {
++            if (tpPhase == 2) {
++                if (!tpScrolled) {
++                    inputListener.onMouseButton(3, true);
++                    inputListener.onMouseButton(3, false);
++                }
++                int lifted = event.getActionIndex();
++                int remaining = -1;
++                for (int i = 0; i < event.getPointerCount(); i++) {
++                    if (i != lifted) { remaining = i; break; }
++                }
++                if (remaining >= 0) {
++                    tpPhase = 1;
++                    tpPrimaryId = event.getPointerId(remaining);
++                    tpLastX = tpStartX = event.getX(remaining);
++                    tpLastY = tpStartY = event.getY(remaining);
++                    tpDownTime = event.getEventTime();
++                    tpMoved = true; // remaining finger must not become a click
++                } else {
++                    resetTouchpadGesture();
++                }
++            }
++            return true;
++        }
++        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
++            if (action == MotionEvent.ACTION_UP && tpPhase == 1 && !tpMoved
++                    && event.getEventTime() - tpDownTime <= TAP_TIMEOUT_MS) {
++                inputListener.onMouseButton(1, true);
++                inputListener.onMouseButton(1, false);
++            }
++            resetTouchpadGesture();
++            return true;
++        }
++        return true;
++    }
++
+     @Override public synchronized boolean onTouchEvent(MotionEvent event) {
+         if ((!encodedMode && bitmap == null) || inputListener == null) return false;
++        // Touchpad mode is for fingers only; a real mouse keeps the original
++        // absolute mapping / captured-pointer path.
++        if (touchpadMode && !event.isFromSource(InputDevice.SOURCE_MOUSE))
++            return onTouchpadEvent(event);
+         int action = event.getActionMasked();
+         if (action != MotionEvent.ACTION_DOWN && action != MotionEvent.ACTION_MOVE
+                 && action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL) return false;
+diff --git a/android-app/src/com/example/winavf/SessionControls.java b/android-app/src/com/example/winavf/SessionControls.java
+index 4b058d7..0ab9291 100644
+--- a/android-app/src/com/example/winavf/SessionControls.java
++++ b/android-app/src/com/example/winavf/SessionControls.java
+@@ -43,6 +43,8 @@ final class SessionControls {
+     private final LinearLayout drawer;
+     private final View scrim;
+     private final GuestIme ime;
++    private final Button keyButton;
++    private final VirtualKeyPanel keys;
+     private boolean restoreCapture;
+ 
+     SessionControls(Activity activity, FrameLayout page, FrameSurfaceView frame, GuestDisplaySurfaces surfaces,
+@@ -72,6 +74,13 @@ final class SessionControls {
+             connection.send(GuestInput.KEY, 0, key, 0);
+         });
+         page.addView(ime, new FrameLayout.LayoutParams(1, 1));
++        keys = new VirtualKeyPanel(activity, page,
++                (kind, state, first, second) -> connection.send(kind, state, first, second));
++        keyButton = createKeyButton();
++        var keyButtonLayout = new FrameLayout.LayoutParams(dp(42), dp(42), Gravity.TOP | Gravity.END);
++        keyButtonLayout.setMargins(0, dp(62), dp(12), 0);
++        page.addView(keyButton, keyButtonLayout);
++        frame.setTouchpadMode(activity.getPreferences(0).getBoolean("touchpad_mode", false));
+     }
+ 
+     boolean isOpen() { return drawer.getVisibility() == View.VISIBLE; }
+@@ -81,7 +90,7 @@ final class SessionControls {
+         else open();
+     }
+ 
+-    void dismissIme() { ime.dismiss(); }
++    void dismissIme() { ime.dismiss(); keys.hide(); }
+ 
+     void open() {
+         if (!host.frameVisible() || isOpen()) return;
+@@ -100,6 +109,8 @@ final class SessionControls {
+         drawer.setVisibility(View.VISIBLE);
+         drawer.animate().alpha(1f).translationX(0f).setDuration(190).setInterpolator(new DecelerateInterpolator()).start();
+         button.setVisibility(View.GONE);
++        keyButton.setVisibility(View.GONE);
++        keys.hide();
+         button.setContentDescription("Close session controls");
+     }
+ 
+@@ -131,7 +142,7 @@ final class SessionControls {
+         restoreCapture = false;
+     }
+ 
+-    void hideButton() { button.setVisibility(View.GONE); }
++    void hideButton() { button.setVisibility(View.GONE); keyButton.setVisibility(View.GONE); }
+ 
+     void revealButton() {
+         if (!host.frameVisible() || isOpen()) return;
+@@ -139,6 +150,7 @@ final class SessionControls {
+         button.setVisibility(buttonVisibility());
+         button.setAlpha(.92f);
+         button.bringToFront();
++        keyButton.setVisibility(buttonVisibility());
+         button.setContentDescription("Open session controls");
+     }
+ 
+@@ -153,18 +165,31 @@ final class SessionControls {
+                         : "Сохраните работу в Ubuntu. U-AVF переподключится после перезагрузки.",
+                 "Перезагрузить", windows, host::reboot) : null;
+         boolean temporary = !windows && activity.getPreferences(0).getBoolean("linux_current_boot_temporary", false);
+-        var controls = new SessionDrawer(activity, temporary, restoreCapture ? "Захват мыши" : "Мышь", graphics,
++        var controls = new SessionDrawer(activity, temporary, pointerModeLabel(), graphics,
+                 this::close, this::choosePointerMode, this::chooseDisplayMode, () -> host.preferences("Performance"),
+                 host::shutdown, restart);
+         drawer.addView(controls, new LinearLayout.LayoutParams(-1, -1));
+     }
+ 
++    private String pointerModeLabel() {
++        if (frame.isTouchpadMode()) return "Тачпад";
++        return restoreCapture ? "Захват мыши" : "Мышь";
++    }
++
+     private void choosePointerMode() {
+-        ProductDialog.choose(activity, "Мышь", "Управление указателем",
+-                new String[]{"Захватить указатель", "Освободить указатель"}, restoreCapture ? 0 : 1, index -> {
+-                    restoreCapture = index == 0;
+-                    close();
+-                });
++        boolean touchpad = frame.isTouchpadMode();
++        String[] options = {"Захватить указатель", "Освободить указатель",
++                "Тачпад (свайп — курсор, тап — клик)"};
++        int selected = touchpad ? 2 : (restoreCapture ? 0 : 1);
++        ProductDialog.choose(activity, "Мышь", "Управление указателем", options, selected, index -> {
++            boolean nextTouchpad = index == 2;
++            restoreCapture = index == 0;
++            activity.getPreferences(0).edit().putBoolean("touchpad_mode", nextTouchpad).apply();
++            frame.setTouchpadMode(nextTouchpad);
++            if (restoreCapture || nextTouchpad) input.resetPointer();
++            if (nextTouchpad && frame.isPointerCaptured()) frame.releaseCapturedPointer();
++            close();
++        });
+     }
+ 
+     private void chooseDisplayMode(View anchor) {
+@@ -201,6 +226,23 @@ final class SessionControls {
+         return result;
+     }
+ 
++    private Button createKeyButton() {
++        var result = new Button(activity);
++        result.setText(UiLanguage.text("\u2328"));
++        result.setTextSize(18f);
++        result.setTextColor(0xffffffff);
++        result.setAllCaps(false);
++        result.setTypeface(ProductFont.load(activity));
++        var background = new GradientDrawable();
++        background.setColor(-14406859);
++        background.setCornerRadius(dp(12));
++        background.setStroke(dp(1), 0xcc293b4f);
++        result.setBackground(background);
++        result.setContentDescription("Toggle virtual keyboard");
++        result.setOnClickListener(view -> { if (host.frameVisible()) keys.toggle(); });
++        return result;
++    }
++
+     private void hideDrawer() {
+         drawer.setVisibility(View.GONE);
+         drawer.setAlpha(1f);
