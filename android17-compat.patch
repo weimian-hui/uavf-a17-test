@@ -2841,3 +2841,28 @@ index 0b21678..6dad038 100644
                  call(builder,"setProtectedVm",boolean.class,false);call(builder,"setMemoryBytes",long.class,4294967296L);
                  call(builder,"setCpuTopology",int.class,config.getField("CPU_TOPOLOGY_ONE_CPU").getInt(null));
                  call(builder,"setDebugLevel",int.class,1);call(builder,"setConsoleInputDevice",String.class,"ttyS0");
+diff --git a/tools/release/assemble-release-base.py b/tools/release/assemble-release-base.py
+--- a/tools/release/assemble-release-base.py
++++ b/tools/release/assemble-release-base.py
+@@ -184,7 +184,20 @@
+         if entry.filename=='assets/windows-setup/guided.delta':
+             continue
+         if entry.filename in replaced or entry.filename in product_ui or entry.filename in mavk_entries or entry.filename in windows_entries or entry.filename.startswith(('META-INF/','res/','assets/legal/')) or entry.filename=='classes.dex':continue
+-        data=original.read(entry.filename);result.writestr(entry,data)
++        data=original.read(entry.filename)
++        # A17 fix: the inherited BASE.CMD registers the display broker with a
++        # malformed ImagePath (leading "\SystemRoot\" missing the % signs).
++        # Correct that one byte sequence so a fresh Windows install registers
++        # a working service; no offline registry hive edit is needed.
++        if entry.filename=='assets/windows-setup/BASE.CMD':
++            bad=b'\\SystemRoot\\System32\\uavf-display-broker.exe'
++            good=b'%SystemRoot%\\System32\\uavf-display-broker.exe'
++            if bad in data:
++                print('A17-corrected BASE.CMD display broker ImagePath')
++                data=data.replace(bad,good)
++            else:
++                print('WARNING: expected malformed broker ImagePath not found in BASE.CMD')
++        result.writestr(entry,data)
+         preserved.append({'path':entry.filename,'sha256':hashlib.sha256(data).hexdigest().upper()})
+     for entry in resource.infolist():result.writestr(entry,resource.read(entry.filename))
+     for name,path in product_ui.items():result.writestr(name,path.read_bytes(),compress_type=zipfile.ZIP_DEFLATED)
