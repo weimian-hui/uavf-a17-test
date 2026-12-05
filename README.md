@@ -6,6 +6,15 @@
 - 目标机型：vivo X200s（天玑 9400+，Android 17），用 AVF 框架跑 Windows 11
 - 当前版本：**1.2-a17-test10**（versionCode 25）
 
+## 来源说明（不是原创）
+
+这个仓库不是原创项目。本仓库只包含针对上游源码的补丁和构建配置，App 本体全部来自别人的源码：
+
+- **上游原作者**：[dt0-imsyu/U-AVF](https://github.com/dt0-imsyu/U-AVF) —— U-AVF 的原始作者，本仓库的补丁就是改的这份源码（commit `339ebed`，tag v1.2）。
+- **参考的移植版**：[villager1314/U-AVF-iPA2575-port](https://github.com/villager1314/U-AVF-iPA2575-port) —— 该作者基于同一上游做的移植，维护 iPA2575 / Android 16（API 36）的兼容性测试，本仓库的 Android 17 适配工作参考了它的思路。
+
+简单说：代码是上游原作者写的，移植版作者在上游基础上改了一版，我们这个仓库是在这两份工作的基础上，针对 Android 17 另外打的补丁。请勿把本仓库当成原创项目。
+
 ## 现在是什么状态
 
 test10 已经在 GitHub Actions 上构建成功，APK 在 Actions 的 Artifacts 里。
