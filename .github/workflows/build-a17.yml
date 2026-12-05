@@ -3,7 +3,7 @@
 # Manual trigger only. Builds dt0-imsyu/U-AVF @ 339ebed with the
 # Android 17 compatibility patch (android17-compat.patch, repo root),
 # using the stock 1.2 BaseApk as the platform-payload base.
-# Output: U-AVF-1.2-a17-test4-net-release.apk (test signature, generated
+# Output: U-AVF-1.2-a17-test5-release.apk (test signature, generated
 # fresh on the runner — NOT the upstream release key).
 
 name: Build U-AVF Android 17 test APK
@@ -18,8 +18,8 @@ env:
   BASE_APK_URL: https://github.com/dt0-imsyu/U-AVF/releases/download/v1.2/U-AVF-1.2-release.apk
   BASE_APK_SHA256: a2d177f49a91b8ba767445ebfc2de8d905c848dc657593b8c0894fe0cabe6c63
   UAvf_REF: 339ebed20306e68ae95652844cff6d0cbf08c246
-  VERSION_NAME: 1.2-a17-test4-net
-  VERSION_CODE: 19
+  VERSION_NAME: 1.2-a17-test5
+  VERSION_CODE: 20
 
 jobs:
   build:
@@ -166,7 +166,7 @@ jobs:
       - name: Upload test APK
         uses: actions/upload-artifact@v4
         with:
-          name: U-AVF-1.2-a17-test4-net
-          path: out/U-AVF-1.2-a17-test4-net-release.apk
+          name: U-AVF-1.2-a17-test5
+          path: out/U-AVF-1.2-a17-test5-release.apk
           retention-days: 7
           if-no-files-found: error
